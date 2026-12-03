@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -24,6 +25,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
@@ -32,6 +34,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.HrshD1eux.DocLite.core.utils.DocumentPrintHelper
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -43,6 +47,7 @@ fun ImageViewerScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(fileUri) {
         viewModel.loadImage(fileUri)
@@ -69,6 +74,20 @@ fun ImageViewerScreen(
                     if (uiSuccess != null) {
                         IconButton(onClick = viewModel::rotateRight) {
                             Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate")
+                        }
+                        IconButton(
+                            onClick = {
+                                scope.launch {
+                                    DocumentPrintHelper.printImage(
+                                        context = context,
+                                        imageUri = uiSuccess.uri,
+                                        title = uiSuccess.fileName,
+                                        rotationDegrees = uiSuccess.rotationDegrees
+                                    )
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Default.Print, contentDescription = "Print Image")
                         }
                         IconButton(
                             onClick = {

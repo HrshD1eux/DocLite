@@ -44,6 +44,11 @@ sealed interface WordUiState {
         val fontColorHex: String = "#1C1B1F",
         val canUndo: Boolean = false,
         val canRedo: Boolean = false,
+        val isModified: Boolean = false,
+        val isSaving: Boolean = false,
+        val isSelectAllMode: Boolean = false,
+        val readerFontScale: Float = 1.0f,
+        val needsSaveAsPrompt: Boolean = false,
         val saveStatus: String? = null
     ) : WordUiState
     data class Error(val message: String) : WordUiState
@@ -60,6 +65,7 @@ class WordViewModel(
 
     private var undoStack = mutableListOf<List<WordBodyElement>>()
     private var redoStack = mutableListOf<List<WordBodyElement>>()
+    private var lastSavedElements: List<WordBodyElement>? = null
 
     private var undoDebounceJob: Job? = null
     private var pendingUndoSnapshot: List<WordBodyElement>? = null
@@ -84,6 +90,10 @@ class WordViewModel(
 
             val result = documentRepository.loadWordDocument(uri)
             result.onSuccess { doc ->
+                undoStack.clear()
+                redoStack.clear()
+                pendingUndoSnapshot = null
+                lastSavedElements = doc.bodyElements
                 val isNewDoc = doc.paragraphs.size <= 1 && (
                     doc.paragraphs.firstOrNull()?.getPlainText()?.contains("Welcome to your new DocLite document") == true ||
                     doc.paragraphs.firstOrNull()?.getPlainText()?.isBlank() == true
@@ -99,7 +109,8 @@ class WordViewModel(
                     isHeader = firstPara?.isHeader == true,
                     headerLevel = firstPara?.headerLevel ?: 0,
                     isBullet = firstPara?.bulletPrefix != null,
-                    isEditing = isNewDoc
+                    isEditing = isNewDoc,
+                    isModified = false
                 )
                 try {
                     fileRepository.recordRecentFile(
@@ -124,7 +135,57 @@ class WordViewModel(
 
     fun toggleEditMode() {
         val currentState = _uiState.value as? WordUiState.Success ?: return
-        _uiState.value = currentState.copy(isEditing = !currentState.isEditing)
+        _uiState.value = currentState.copy(
+            isEditing = !currentState.isEditing,
+            isSelectAllMode = false
+        )
+    }
+
+    fun toggleSelectAllMode(enabled: Boolean? = null) {
+        val currentState = _uiState.value as? WordUiState.Success ?: return
+        val next = enabled ?: !currentState.isSelectAllMode
+        _uiState.value = currentState.copy(isSelectAllMode = next)
+    }
+
+    fun adjustReaderFontScale(delta: Float) {
+        val currentState = _uiState.value as? WordUiState.Success ?: return
+        val nextScale = (currentState.readerFontScale + delta).coerceIn(0.7f, 2.0f)
+        _uiState.value = currentState.copy(readerFontScale = nextScale)
+    }
+
+    fun resetReaderFontScale() {
+        val currentState = _uiState.value as? WordUiState.Success ?: return
+        _uiState.value = currentState.copy(readerFontScale = 1.0f)
+    }
+
+    fun getFullDocumentPlainText(): String {
+        val currentState = _uiState.value as? WordUiState.Success ?: return ""
+        val sb = StringBuilder()
+        currentState.document.bodyElements.forEach { elem ->
+            when (elem) {
+                is WordBodyElement.ParagraphElement -> {
+                    val txt = elem.paragraph.getPlainText()
+                    if (sb.isNotEmpty()) sb.append("\n")
+                    sb.append(txt)
+                }
+                is WordBodyElement.TableElement -> {
+                    if (sb.isNotEmpty()) sb.append("\n")
+                    elem.table.rows.forEach { row ->
+                        sb.append(row.cells.joinToString("\t") { it.text }).append("\n")
+                    }
+                }
+                is WordBodyElement.PageBreakElement -> {
+                    if (sb.isNotEmpty()) sb.append("\n")
+                }
+                is WordBodyElement.ImageElement -> {
+                    elem.caption?.takeIf { it.isNotBlank() }?.let { cap ->
+                        if (sb.isNotEmpty()) sb.append("\n")
+                        sb.append(cap)
+                    }
+                }
+            }
+        }
+        return sb.toString().trim()
     }
 
     fun setActiveElement(index: Int) {
@@ -176,6 +237,13 @@ class WordViewModel(
         val oldText = p.getPlainText()
         if (oldText == text) return
 
+        val runText = if (p.bulletPrefix != null && text.startsWith(p.bulletPrefix)) {
+            text.removePrefix(p.bulletPrefix)
+        } else {
+            text
+        }
+        val effectiveBullet = if (p.bulletPrefix != null && text.startsWith(p.bulletPrefix)) p.bulletPrefix else null
+
         if (pendingUndoSnapshot == null) {
             pendingUndoSnapshot = currentElements.toList()
         }
@@ -190,15 +258,15 @@ class WordViewModel(
 
         val existingRuns = p.runs
         val updatedRuns = if (existingRuns.size == 1) {
-            listOf(existingRuns[0].copy(text = text))
+            listOf(existingRuns[0].copy(text = runText, rawXml = null))
         } else if (existingRuns.isEmpty()) {
-            listOf(TextRun(text = text))
+            listOf(TextRun(text = runText))
         } else {
-            // Preserve first run style for single-line paragraph edits
-            listOf(TextRun(text = text, style = existingRuns.first().style))
+            // Preserve first run style for edited paragraph
+            listOf(TextRun(text = runText, style = existingRuns.first().style))
         }
 
-        val updatedParagraph = p.copy(runs = updatedRuns, rawXml = null)
+        val updatedParagraph = p.copy(runs = updatedRuns, bulletPrefix = effectiveBullet, rawXml = null)
         val updatedElements = currentElements.toMutableList()
         updatedElements[bodyIndex] = WordBodyElement.ParagraphElement(updatedParagraph)
 
@@ -217,8 +285,165 @@ class WordViewModel(
             document = updatedDoc,
             activeElementIndex = bodyIndex,
             canUndo = undoStack.isNotEmpty() || pendingUndoSnapshot != null,
-            canRedo = redoStack.isNotEmpty()
+            canRedo = redoStack.isNotEmpty(),
+            isModified = updatedElements != lastSavedElements
         )
+    }
+
+    /**
+     * Updates a contiguous range of ParagraphElements `[startBodyIndex..endBodyIndex]` from a unified
+     * continuous text editor block without isolated paragraph text boxes.
+     * Unchanged paragraphs keep their exact `rawXml` and multi-run styling untouched.
+     */
+    fun updateParagraphBlock(
+        startBodyIndex: Int,
+        endBodyIndex: Int,
+        newBlockText: String,
+        cursorLineOffset: Int = 0
+    ) {
+        val currentState = _uiState.value as? WordUiState.Success ?: return
+        val currentElements = currentState.document.bodyElements
+        if (startBodyIndex !in currentElements.indices || endBodyIndex !in currentElements.indices || startBodyIndex > endBodyIndex) {
+            return
+        }
+
+        val oldSlice = (startBodyIndex..endBodyIndex).mapNotNull { idx ->
+            (currentElements[idx] as? WordBodyElement.ParagraphElement)?.paragraph
+        }
+        if (oldSlice.size != (endBodyIndex - startBodyIndex + 1)) return
+
+        val oldLines = oldSlice.map { it.getPlainText() }
+        val newLines = newBlockText.split("\n")
+        if (oldLines == newLines) return
+
+        if (pendingUndoSnapshot == null) {
+            pendingUndoSnapshot = currentElements.toList()
+        }
+        undoDebounceJob?.cancel()
+        undoDebounceJob = viewModelScope.launch {
+            delay(800)
+            pendingUndoSnapshot?.let { snapshot ->
+                commitUndo(snapshot)
+                pendingUndoSnapshot = null
+            }
+        }
+
+        val newParagraphs = mutableListOf<Paragraph>()
+        if (newLines.size == oldSlice.size) {
+            for (i in newLines.indices) {
+                val orig = oldSlice[i]
+                val lineTxt = newLines[i]
+                if (lineTxt == oldLines[i]) {
+                    newParagraphs.add(orig)
+                } else {
+                    newParagraphs.add(buildUpdatedParagraph(orig, lineTxt))
+                }
+            }
+        } else {
+            // Preserve unchanged prefix and suffix paragraphs byte-for-byte
+            var prefix = 0
+            val minSize = minOf(oldSlice.size, newLines.size)
+            while (prefix < minSize && oldLines[prefix] == newLines[prefix]) {
+                prefix++
+            }
+            var suffix = 0
+            while (suffix < (minSize - prefix) &&
+                oldLines[oldSlice.size - 1 - suffix] == newLines[newLines.size - 1 - suffix]
+            ) {
+                suffix++
+            }
+
+            for (i in 0 until prefix) {
+                newParagraphs.add(oldSlice[i])
+            }
+            val midNewEnd = newLines.size - suffix
+            val midOldEnd = oldSlice.size - suffix
+            for (i in prefix until midNewEnd) {
+                val templateIndex = (prefix + (i - prefix)).coerceAtMost((midOldEnd - 1).coerceAtLeast(0))
+                val template = oldSlice.getOrElse(templateIndex) { oldSlice.lastOrNull() ?: Paragraph() }
+                val lineTxt = newLines[i]
+                if (i < midOldEnd) {
+                    newParagraphs.add(buildUpdatedParagraph(template, lineTxt))
+                } else {
+                    val baseStyle = template.runs.firstOrNull()?.style ?: com.HrshD1eux.DocLite.models.TextStyle()
+                    val cleanBodyStyle = if (template.isHeader) baseStyle.copy(isBold = false, fontSizeSp = 16f) else baseStyle
+                    val runText = if (template.bulletPrefix != null && lineTxt.startsWith(template.bulletPrefix)) {
+                        lineTxt.removePrefix(template.bulletPrefix)
+                    } else lineTxt
+                    val bullet = if (template.bulletPrefix != null && lineTxt.startsWith(template.bulletPrefix)) template.bulletPrefix else null
+                    newParagraphs.add(
+                        Paragraph(
+                            runs = listOf(TextRun(text = runText, style = cleanBodyStyle)),
+                            alignment = template.alignment,
+                            bulletPrefix = bullet,
+                            spacingBeforeDp = template.spacingBeforeDp,
+                            spacingAfterDp = template.spacingAfterDp
+                        )
+                    )
+                }
+            }
+            for (i in (newLines.size - suffix) until newLines.size) {
+                val origIdx = oldSlice.size - (newLines.size - i)
+                newParagraphs.add(oldSlice[origIdx])
+            }
+        }
+
+        val updatedElements = mutableListOf<WordBodyElement>()
+        updatedElements.addAll(currentElements.subList(0, startBodyIndex))
+        updatedElements.addAll(newParagraphs.map { WordBodyElement.ParagraphElement(it) })
+        if (endBodyIndex + 1 < currentElements.size) {
+            updatedElements.addAll(currentElements.subList(endBodyIndex + 1, currentElements.size))
+        }
+
+        val (totalWords, totalChars) = recalculateCounts(updatedElements)
+        val activeIdx = (startBodyIndex + cursorLineOffset.coerceIn(0, (newParagraphs.size - 1).coerceAtLeast(0)))
+            .coerceIn(0, (updatedElements.size - 1).coerceAtLeast(0))
+
+        _uiState.value = currentState.copy(
+            document = currentState.document.copy(
+                bodyElements = updatedElements,
+                wordCount = totalWords,
+                characterCount = totalChars
+            ),
+            activeElementIndex = activeIdx,
+            canUndo = undoStack.isNotEmpty() || pendingUndoSnapshot != null,
+            canRedo = redoStack.isNotEmpty(),
+            isModified = updatedElements != lastSavedElements
+        )
+    }
+
+    private fun buildUpdatedParagraph(orig: Paragraph, lineText: String): Paragraph {
+        val hadBullet = orig.bulletPrefix != null
+        val keepsBullet = hadBullet && lineText.startsWith(orig.bulletPrefix!!)
+        val runText = if (keepsBullet) lineText.removePrefix(orig.bulletPrefix!!) else lineText
+        val existingRuns = orig.runs
+        val updatedRuns = if (existingRuns.size == 1) {
+            listOf(existingRuns[0].copy(text = runText, rawXml = null))
+        } else if (existingRuns.isEmpty()) {
+            listOf(TextRun(text = runText))
+        } else {
+            listOf(TextRun(text = runText, style = existingRuns.first().style))
+        }
+        return orig.copy(
+            runs = updatedRuns,
+            bulletPrefix = if (keepsBullet) orig.bulletPrefix else null,
+            rawXml = null
+        )
+    }
+
+    private fun recalculateCounts(elements: List<WordBodyElement>): Pair<Int, Int> {
+        var words = 0
+        var chars = 0
+        elements.forEach { elem ->
+            if (elem is WordBodyElement.ParagraphElement) {
+                val txt = elem.paragraph.getPlainText()
+                chars += txt.length
+                if (txt.isNotBlank()) {
+                    words += txt.trim().split("\\s+".toRegex()).count { it.isNotEmpty() }
+                }
+            }
+        }
+        return words to chars
     }
 
     fun addParagraph() {
@@ -230,7 +455,8 @@ class WordViewModel(
         _uiState.value = currentState.copy(
             document = currentState.document.copy(bodyElements = updatedElements),
             activeElementIndex = updatedElements.lastIndex,
-            canUndo = undoStack.isNotEmpty()
+            canUndo = undoStack.isNotEmpty(),
+            isModified = updatedElements != lastSavedElements
         )
     }
 
@@ -257,7 +483,8 @@ class WordViewModel(
         _uiState.value = currentState.copy(
             document = currentState.document.copy(bodyElements = currentElements),
             activeElementIndex = insertAfterIndex,
-            canUndo = undoStack.isNotEmpty()
+            canUndo = undoStack.isNotEmpty(),
+            isModified = currentElements != lastSavedElements
         )
     }
 
@@ -296,7 +523,8 @@ class WordViewModel(
                 characterCount = (currentState.document.characterCount - removedChars).coerceAtLeast(0)
             ),
             activeElementIndex = nextActive,
-            canUndo = undoStack.isNotEmpty()
+            canUndo = undoStack.isNotEmpty(),
+            isModified = currentElements != lastSavedElements
         )
     }
 
@@ -332,7 +560,8 @@ class WordViewModel(
         _uiState.value = currentState.copy(
             document = currentState.document.copy(bodyElements = currentElements),
             activeElementIndex = targetIndex + 1,
-            canUndo = undoStack.isNotEmpty()
+            canUndo = undoStack.isNotEmpty(),
+            isModified = currentElements != lastSavedElements
         )
     }
 
@@ -348,7 +577,8 @@ class WordViewModel(
         _uiState.value = currentState.copy(
             document = currentState.document.copy(bodyElements = currentElements),
             activeElementIndex = insertAt,
-            canUndo = undoStack.isNotEmpty()
+            canUndo = undoStack.isNotEmpty(),
+            isModified = currentElements != lastSavedElements
         )
     }
 
@@ -362,16 +592,17 @@ class WordViewModel(
         _uiState.value = currentState.copy(
             document = currentState.document.copy(bodyElements = currentElements),
             activeElementIndex = (elementIndex - 1).coerceAtLeast(0),
-            canUndo = undoStack.isNotEmpty()
+            canUndo = undoStack.isNotEmpty(),
+            isModified = currentElements != lastSavedElements
         )
     }
 
     fun toggleBold() {
         val currentState = _uiState.value as? WordUiState.Success ?: return
         val newBold = !currentState.isBold
-        applyFormattingToActiveParagraph { p ->
+        applyFormattingToTargetParagraphs { p ->
             val updatedRuns = p.runs.map { run ->
-                run.copy(style = run.style.copy(isBold = newBold))
+                run.copy(style = run.style.copy(isBold = newBold), rawXml = null)
             }
             p.copy(runs = updatedRuns)
         }
@@ -383,9 +614,9 @@ class WordViewModel(
     fun toggleItalic() {
         val currentState = _uiState.value as? WordUiState.Success ?: return
         val newItalic = !currentState.isItalic
-        applyFormattingToActiveParagraph { p ->
+        applyFormattingToTargetParagraphs { p ->
             val updatedRuns = p.runs.map { run ->
-                run.copy(style = run.style.copy(isItalic = newItalic))
+                run.copy(style = run.style.copy(isItalic = newItalic), rawXml = null)
             }
             p.copy(runs = updatedRuns)
         }
@@ -397,9 +628,9 @@ class WordViewModel(
     fun toggleUnderline() {
         val currentState = _uiState.value as? WordUiState.Success ?: return
         val newUnderline = !currentState.isUnderline
-        applyFormattingToActiveParagraph { p ->
+        applyFormattingToTargetParagraphs { p ->
             val updatedRuns = p.runs.map { run ->
-                run.copy(style = run.style.copy(isUnderline = newUnderline))
+                run.copy(style = run.style.copy(isUnderline = newUnderline), rawXml = null)
             }
             p.copy(runs = updatedRuns)
         }
@@ -410,7 +641,7 @@ class WordViewModel(
 
     fun setAlignment(alignment: TextAlignment) {
         val currentState = _uiState.value as? WordUiState.Success ?: return
-        applyFormattingToActiveParagraph { p ->
+        applyFormattingToTargetParagraphs { p ->
             p.copy(alignment = alignment)
         }
         _uiState.update { state ->
@@ -423,22 +654,37 @@ class WordViewModel(
         val isCurrentlyThisHeading = currentState.isHeader && currentState.headerLevel == level
         val newHeader = !isCurrentlyThisHeading
         val newLevel = if (newHeader) level else 0
+        val targetSizeSp = if (newHeader) {
+            when (newLevel) {
+                1 -> 24f
+                2 -> 20f
+                else -> 18f
+            }
+        } else 16f
 
-        applyFormattingToActiveParagraph { p ->
+        applyFormattingToTargetParagraphs { p ->
+            val updatedRuns = p.runs.map { run ->
+                run.copy(style = run.style.copy(fontSizeSp = targetSizeSp, isBold = newHeader || run.style.isBold), rawXml = null)
+            }
             p.copy(
+                runs = updatedRuns,
                 isHeader = newHeader,
                 headerLevel = newLevel
             )
         }
         _uiState.update { state ->
-            (state as? WordUiState.Success)?.copy(isHeader = newHeader, headerLevel = newLevel) ?: state
+            (state as? WordUiState.Success)?.copy(
+                isHeader = newHeader,
+                headerLevel = newLevel,
+                fontSizeSp = targetSizeSp
+            ) ?: state
         }
     }
 
     fun toggleBullet() {
         val currentState = _uiState.value as? WordUiState.Success ?: return
         val newBullet = !currentState.isBullet
-        applyFormattingToActiveParagraph { p ->
+        applyFormattingToTargetParagraphs { p ->
             p.copy(bulletPrefix = if (newBullet) "• " else null)
         }
         _uiState.update { state ->
@@ -448,14 +694,38 @@ class WordViewModel(
 
     fun setFontSize(sp: Float) {
         val clampedSp = sp.coerceIn(8f, 72f)
-        applyFormattingToActiveParagraph { p ->
+        applyFormattingToTargetParagraphs { p ->
             val updatedRuns = p.runs.map { run ->
-                run.copy(style = run.style.copy(fontSizeSp = clampedSp))
+                run.copy(style = run.style.copy(fontSizeSp = clampedSp), rawXml = null)
             }
             p.copy(runs = updatedRuns)
         }
         _uiState.update { state ->
             (state as? WordUiState.Success)?.copy(fontSizeSp = clampedSp) ?: state
+        }
+    }
+
+    fun adjustFontSize(deltaSp: Float) {
+        val currentState = _uiState.value as? WordUiState.Success ?: return
+        if (currentState.isSelectAllMode) {
+            applyFormattingToTargetParagraphs { p ->
+                val updatedRuns = p.runs.map { run ->
+                    val currentRunSize = run.style.fontSizeSp.takeIf { it > 0f } ?: 16f
+                    val nextRunSize = (currentRunSize + deltaSp).coerceIn(8f, 72f)
+                    run.copy(style = run.style.copy(fontSizeSp = nextRunSize), rawXml = null)
+                }
+                p.copy(runs = updatedRuns)
+            }
+            val nextBadgeSize = (currentState.fontSizeSp + deltaSp).coerceIn(8f, 72f)
+            _uiState.update { state ->
+                (state as? WordUiState.Success)?.copy(fontSizeSp = nextBadgeSize) ?: state
+            }
+        } else {
+            val activeElem = currentState.document.bodyElements.getOrNull(currentState.activeElementIndex)
+            val baseSize = (activeElem as? WordBodyElement.ParagraphElement)
+                ?.paragraph?.runs?.firstOrNull()?.style?.fontSizeSp
+                ?: currentState.fontSizeSp
+            setFontSize(baseSize + deltaSp)
         }
     }
 
@@ -482,7 +752,8 @@ class WordViewModel(
         _uiState.value = currentState.copy(
             document = currentState.document.copy(bodyElements = currentElements),
             activeElementIndex = insertPos,
-            canUndo = undoStack.isNotEmpty()
+            canUndo = undoStack.isNotEmpty(),
+            isModified = currentElements != lastSavedElements
         )
     }
 
@@ -507,7 +778,8 @@ class WordViewModel(
 
         _uiState.value = currentState.copy(
             document = currentState.document.copy(bodyElements = updatedElements),
-            canUndo = undoStack.isNotEmpty()
+            canUndo = undoStack.isNotEmpty(),
+            isModified = updatedElements != lastSavedElements
         )
     }
 
@@ -526,7 +798,8 @@ class WordViewModel(
 
         _uiState.value = currentState.copy(
             document = currentState.document.copy(bodyElements = updatedElements),
-            canUndo = undoStack.isNotEmpty()
+            canUndo = undoStack.isNotEmpty(),
+            isModified = updatedElements != lastSavedElements
         )
     }
 
@@ -544,26 +817,44 @@ class WordViewModel(
 
         _uiState.value = currentState.copy(
             document = currentState.document.copy(bodyElements = updatedElements),
-            canUndo = undoStack.isNotEmpty()
+            canUndo = undoStack.isNotEmpty(),
+            isModified = updatedElements != lastSavedElements
         )
     }
 
-    private fun applyFormattingToActiveParagraph(transform: (Paragraph) -> Paragraph) {
+    private fun applyFormattingToTargetParagraphs(transform: (Paragraph) -> Paragraph) {
         val currentState = _uiState.value as? WordUiState.Success ?: return
         val elements = currentState.document.bodyElements
-        val activeIdx = currentState.activeElementIndex
 
-        val elem = elements.getOrNull(activeIdx) as? WordBodyElement.ParagraphElement ?: return
-        commitUndoImmediate(elements)
+        if (currentState.isSelectAllMode) {
+            val hasParagraphs = elements.any { it is WordBodyElement.ParagraphElement }
+            if (!hasParagraphs) return
+            commitUndoImmediate(elements)
+            val updatedElements = elements.map { elem ->
+                if (elem is WordBodyElement.ParagraphElement) {
+                    WordBodyElement.ParagraphElement(transform(elem.paragraph).copy(rawXml = null))
+                } else elem
+            }
+            _uiState.value = currentState.copy(
+                document = currentState.document.copy(bodyElements = updatedElements),
+                canUndo = undoStack.isNotEmpty(),
+                isModified = updatedElements != lastSavedElements
+            )
+        } else {
+            val activeIdx = currentState.activeElementIndex
+            val elem = elements.getOrNull(activeIdx) as? WordBodyElement.ParagraphElement ?: return
+            commitUndoImmediate(elements)
 
-        val updatedParagraph = transform(elem.paragraph).copy(rawXml = null)
-        val updatedElements = elements.toMutableList()
-        updatedElements[activeIdx] = WordBodyElement.ParagraphElement(updatedParagraph)
+            val updatedParagraph = transform(elem.paragraph).copy(rawXml = null)
+            val updatedElements = elements.toMutableList()
+            updatedElements[activeIdx] = WordBodyElement.ParagraphElement(updatedParagraph)
 
-        _uiState.value = currentState.copy(
-            document = currentState.document.copy(bodyElements = updatedElements),
-            canUndo = undoStack.isNotEmpty()
-        )
+            _uiState.value = currentState.copy(
+                document = currentState.document.copy(bodyElements = updatedElements),
+                canUndo = undoStack.isNotEmpty(),
+                isModified = updatedElements != lastSavedElements
+            )
+        }
     }
 
     fun undo() {
@@ -579,7 +870,8 @@ class WordViewModel(
                 document = currentState.document.copy(bodyElements = previous),
                 activeElementIndex = nextActive,
                 canUndo = undoStack.isNotEmpty(),
-                canRedo = true
+                canRedo = true,
+                isModified = previous != lastSavedElements
             )
             setActiveElement(nextActive)
         }
@@ -596,7 +888,8 @@ class WordViewModel(
                 document = currentState.document.copy(bodyElements = next),
                 activeElementIndex = nextActive,
                 canUndo = true,
-                canRedo = redoStack.isNotEmpty()
+                canRedo = redoStack.isNotEmpty(),
+                isModified = next != lastSavedElements
             )
             setActiveElement(nextActive)
         }
@@ -626,18 +919,138 @@ class WordViewModel(
         redoStack.clear()
     }
 
-    fun saveDocument() {
-        val currentState = _uiState.value as? WordUiState.Success ?: return
-        viewModelScope.launch {
-            val result = documentRepository.saveWordDocument(
-                Uri.parse(currentState.document.fileUri),
-                currentState.document
-            )
+    fun consumeSaveStatus() {
+        _uiState.update { state ->
+            (state as? WordUiState.Success)?.copy(saveStatus = null) ?: state
+        }
+    }
+
+    fun consumeSaveAsPrompt() {
+        _uiState.update { state ->
+            (state as? WordUiState.Success)?.copy(needsSaveAsPrompt = false) ?: state
+        }
+    }
+
+    fun setSaveStatusMessage(message: String) {
+        _uiState.update { state ->
+            (state as? WordUiState.Success)?.copy(saveStatus = message) ?: state
+        }
+    }
+
+    fun saveDocument(onComplete: ((Boolean) -> Unit)? = null) {
+        val currentState = _uiState.value as? WordUiState.Success ?: run {
+            onComplete?.invoke(false)
+            return
+        }
+        flushPendingUndo(currentState.document.bodyElements)
+        val latestState = _uiState.value as? WordUiState.Success ?: return
+        val uriStr = latestState.document.fileUri
+
+        // Files opened from external read-only apps (e.g. WhatsApp) live in temp cacheDir,
+        // and legacy binary .doc files cannot be overwritten in-place as OOXML .docx.
+        val isExternalCache = uriStr.contains("/opened_external_files/")
+        val isLegacyDoc = latestState.document.title.endsWith(".doc", ignoreCase = true) ||
+            uriStr.endsWith(".doc", ignoreCase = true)
+        if (isExternalCache || isLegacyDoc) {
             _uiState.update { state ->
                 (state as? WordUiState.Success)?.copy(
-                    saveStatus = if (result.isSuccess) "Document Saved!"
-                    else "Failed to Save: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
+                    needsSaveAsPrompt = true,
+                    saveStatus = "Choose where to save a .docx copy"
                 ) ?: state
+            }
+            onComplete?.invoke(false)
+            return
+        }
+
+        _uiState.update { state ->
+            (state as? WordUiState.Success)?.copy(isSaving = true) ?: state
+        }
+        viewModelScope.launch {
+            val result = documentRepository.saveWordDocument(
+                Uri.parse(uriStr),
+                latestState.document
+            )
+            if (result.isSuccess) {
+                lastSavedElements = latestState.document.bodyElements
+                _uiState.update { state ->
+                    (state as? WordUiState.Success)?.copy(
+                        isSaving = false,
+                        isModified = false,
+                        canUndo = undoStack.isNotEmpty(),
+                        saveStatus = "Document Saved!"
+                    ) ?: state
+                }
+                onComplete?.invoke(true)
+            } else {
+                _uiState.update { state ->
+                    (state as? WordUiState.Success)?.copy(
+                        isSaving = false,
+                        needsSaveAsPrompt = true,
+                        saveStatus = "Direct write blocked — choose destination to Save As"
+                    ) ?: state
+                }
+                onComplete?.invoke(false)
+            }
+        }
+    }
+
+    fun saveDocumentAs(
+        targetUri: Uri,
+        newTitle: String? = null,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        val currentState = _uiState.value as? WordUiState.Success ?: run {
+            onComplete?.invoke(false)
+            return
+        }
+        flushPendingUndo(currentState.document.bodyElements)
+        val latestState = _uiState.value as? WordUiState.Success ?: return
+
+        _uiState.update { state ->
+            (state as? WordUiState.Success)?.copy(isSaving = true, needsSaveAsPrompt = false) ?: state
+        }
+        viewModelScope.launch {
+            val result = documentRepository.saveWordDocument(targetUri, latestState.document)
+            if (result.isSuccess) {
+                val baseTitle = (newTitle ?: latestState.document.title)
+                    .replace(Regex("\\.doc$", RegexOption.IGNORE_CASE), ".docx")
+                val finalTitle = if (baseTitle.endsWith(".docx", ignoreCase = true)) baseTitle else "$baseTitle.docx"
+                val newUriStr = targetUri.toString()
+                currentLoadingUri = targetUri
+                lastSavedElements = latestState.document.bodyElements
+
+                _uiState.update { state ->
+                    (state as? WordUiState.Success)?.copy(
+                        document = state.document.copy(title = finalTitle, fileUri = newUriStr),
+                        isSaving = false,
+                        isModified = false,
+                        canUndo = undoStack.isNotEmpty(),
+                        needsSaveAsPrompt = false,
+                        saveStatus = "Saved as $finalTitle"
+                    ) ?: state
+                }
+                try {
+                    fileRepository.recordRecentFile(
+                        DocumentFile(
+                            id = newUriStr,
+                            name = finalTitle,
+                            path = targetUri.path ?: "",
+                            uriString = newUriStr,
+                            sizeBytes = 2048,
+                            lastModified = System.currentTimeMillis(),
+                            format = DocumentFormat.WORD
+                        )
+                    )
+                } catch (_: Throwable) {}
+                onComplete?.invoke(true)
+            } else {
+                _uiState.update { state ->
+                    (state as? WordUiState.Success)?.copy(
+                        isSaving = false,
+                        saveStatus = "Failed to Save: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
+                    ) ?: state
+                }
+                onComplete?.invoke(false)
             }
         }
     }

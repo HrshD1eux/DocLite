@@ -1363,4 +1363,194 @@ class OfficeEngineIntegrationTest {
             println("  Page ${idx + 1}: ${page.elements.size} elements, starts with $summary")
         }
     }
+
+    @Test
+    fun testWordPdfExporterGeneratesValidPdf() = runTest {
+        val sampleDoc = WordDocument(
+            title = "export_sample.docx",
+            fileUri = "file:///tmp/export_sample.docx",
+            bodyElements = listOf(
+                WordBodyElement.ParagraphElement(
+                    Paragraph(
+                        runs = listOf(TextRun("PRACTICAL FILE", TextStyle(isBold = true, fontSizeSp = 22f, fontColorHex = "#1F497D"))),
+                        alignment = com.HrshD1eux.DocLite.models.TextAlignment.CENTER,
+                        isHeader = true,
+                        headerLevel = 1
+                    )
+                ),
+                WordBodyElement.TableElement(
+                    WordTable(
+                        rows = listOf(
+                            WordTableRow(listOf(WordTableCell("S.No.", isHeader = true, backgroundColorHex = "#1F497D"), WordTableCell("Title", isHeader = true, backgroundColorHex = "#1F497D"))),
+                            WordTableRow(listOf(WordTableCell("1"), WordTableCell("Linear Array")))
+                        ),
+                        hasBorders = true
+                    )
+                ),
+                WordBodyElement.PageBreakElement(2),
+                WordBodyElement.ParagraphElement(Paragraph(runs = listOf(TextRun("Page 2 Body Text"))))
+            )
+        )
+
+        val outPdf = File(context.cacheDir, "test_word_export.pdf")
+        if (outPdf.exists()) outPdf.delete()
+
+        val exporter = com.HrshD1eux.DocLite.office.word.WordPdfExporter(context)
+        val ok = exporter.exportToPdfFile(sampleDoc, outPdf, fontScale = 1.0f)
+        assertTrue("WordPdfExporter must produce a non-empty PDF", ok && outPdf.exists() && outPdf.length() > 100L)
+
+        val header = outPdf.inputStream().use { ins ->
+            val buf = ByteArray(5)
+            ins.read(buf)
+            String(buf, Charsets.US_ASCII)
+        }
+        assertEquals("%PDF-", header)
+        outPdf.delete()
+    }
+
+    @Test
+    fun testWordViewModelSaveDirtyStateSaveAsAndBlockEdit() = runTest {
+        val srcFile = File(context.cacheDir, "test_save_src.docx")
+        val saveAsFile = File(context.cacheDir, "test_save_as_dst.docx")
+        if (srcFile.exists()) srcFile.delete()
+        if (saveAsFile.exists()) saveAsFile.delete()
+
+        val srcUri = Uri.fromFile(srcFile)
+        val initialDoc = WordDocument(
+            title = "test_save_src.docx",
+            fileUri = srcUri.toString(),
+            bodyElements = listOf(
+                WordBodyElement.ParagraphElement(Paragraph(runs = listOf(TextRun("Line One")))),
+                WordBodyElement.ParagraphElement(Paragraph(runs = listOf(TextRun("Line Two"))))
+            )
+        )
+        wordEngine.saveDocument(srcUri, initialDoc)
+
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .openHelperFactory(FrameworkSQLiteOpenHelperFactory())
+            .build()
+        val docRepo = DocumentRepository(context, db.pdfAnnotationDao())
+        val fileRepo = FileRepository(context, db.recentFileDao(), db.favoriteFileDao(), db.passwordProtectionDao())
+        val viewModel = WordViewModel(docRepo, fileRepo)
+
+        viewModel.loadDocument(srcUri)
+        var attempts = 0
+        while (viewModel.uiState.value !is WordUiState.Success && attempts < 60) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            Thread.sleep(50)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            attempts++
+        }
+        val loadedState = viewModel.uiState.value as WordUiState.Success
+        assertFalse("Freshly loaded doc should not be marked modified", loadedState.isModified)
+
+        // Edit contiguous block across both paragraphs
+        viewModel.updateParagraphBlock(0, 1, "Line One Edited\nLine Two\nLine Three Added", cursorLineOffset = 2)
+        val editedState = viewModel.uiState.value as WordUiState.Success
+        assertTrue("Block edit must mark document modified", editedState.isModified)
+        assertEquals(3, editedState.document.paragraphs.size)
+        assertEquals("Line Three Added", editedState.document.paragraphs[2].getPlainText())
+
+        // Save in-place and wait for callback
+        var callbackResult: Boolean? = null
+        viewModel.saveDocument { ok -> callbackResult = ok }
+        attempts = 0
+        while (callbackResult == null && attempts < 60) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            Thread.sleep(50)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            attempts++
+        }
+        assertEquals(true, callbackResult)
+        val afterSave = viewModel.uiState.value as WordUiState.Success
+        assertFalse("isModified must clear after save", afterSave.isModified)
+        assertEquals("Document Saved!", afterSave.saveStatus)
+
+        viewModel.consumeSaveStatus()
+        assertEquals(null, (viewModel.uiState.value as WordUiState.Success).saveStatus)
+
+        // Save As to a new destination
+        var saveAsResult: Boolean? = null
+        val saveAsUri = Uri.fromFile(saveAsFile)
+        viewModel.saveDocumentAs(saveAsUri, "renamed_copy.docx") { ok -> saveAsResult = ok }
+        attempts = 0
+        while (saveAsResult == null && attempts < 60) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            Thread.sleep(50)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            attempts++
+        }
+        assertEquals(true, saveAsResult)
+        assertTrue("Save As target file must exist", saveAsFile.exists() && saveAsFile.length() > 0L)
+
+        val reloadedCopy = kotlinx.coroutines.runBlocking { wordEngine.loadDocument(saveAsUri) }
+        assertEquals(3, reloadedCopy.paragraphs.size)
+        assertEquals("Line One Edited", reloadedCopy.paragraphs[0].getPlainText().trim())
+        assertEquals("Line Three Added", reloadedCopy.paragraphs[2].getPlainText().trim())
+
+        srcFile.delete()
+        saveAsFile.delete()
+        db.close()
+    }
+
+    @Test
+    fun testWordViewModelSelectAllAndFontSizeScaling() = runTest {
+        val srcFile = File(context.cacheDir, "test_font_selectall.docx")
+        if (srcFile.exists()) srcFile.delete()
+        val srcUri = Uri.fromFile(srcFile)
+
+        val initialDoc = WordDocument(
+            title = "test_font_selectall.docx",
+            fileUri = srcUri.toString(),
+            bodyElements = listOf(
+                WordBodyElement.ParagraphElement(
+                    Paragraph(
+                        runs = listOf(TextRun("Heading Title", TextStyle(isBold = true, fontSizeSp = 24f))),
+                        isHeader = true,
+                        headerLevel = 1
+                    )
+                ),
+                WordBodyElement.ParagraphElement(
+                    Paragraph(runs = listOf(TextRun("Body Paragraph", TextStyle(fontSizeSp = 14f))))
+                )
+            )
+        )
+        wordEngine.saveDocument(srcUri, initialDoc)
+
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .openHelperFactory(FrameworkSQLiteOpenHelperFactory())
+            .build()
+        val docRepo = DocumentRepository(context, db.pdfAnnotationDao())
+        val fileRepo = FileRepository(context, db.recentFileDao(), db.favoriteFileDao(), db.passwordProtectionDao())
+        val viewModel = WordViewModel(docRepo, fileRepo)
+
+        viewModel.loadDocument(srcUri)
+        var attempts = 0
+        while (viewModel.uiState.value !is WordUiState.Success && attempts < 60) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            Thread.sleep(50)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            attempts++
+        }
+
+        viewModel.toggleSelectAllMode(true)
+        viewModel.adjustFontSize(4f)
+        val scaledState = viewModel.uiState.value as WordUiState.Success
+        val p0Size = scaledState.document.paragraphs[0].runs.first().style.fontSizeSp
+        val p1Size = scaledState.document.paragraphs[1].runs.first().style.fontSizeSp
+        assertEquals(28f, p0Size, 0.1f)
+        assertEquals(18f, p1Size, 0.1f)
+
+        viewModel.adjustReaderFontScale(0.2f)
+        assertEquals(1.2f, (viewModel.uiState.value as WordUiState.Success).readerFontScale, 0.01f)
+
+        val fullPlain = viewModel.getFullDocumentPlainText()
+        assertTrue(fullPlain.contains("Heading Title"))
+        assertTrue(fullPlain.contains("Body Paragraph"))
+
+        srcFile.delete()
+        db.close()
+    }
 }

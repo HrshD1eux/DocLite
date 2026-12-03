@@ -32,7 +32,8 @@ sealed interface ExcelUiState {
         val selectedCol: Int = 0,
         val formulaInput: String = "",
         val isEditingCell: Boolean = false,
-        val saveStatus: String? = null
+        val saveStatus: String? = null,
+        val needsSaveAsPrompt: Boolean = false
     ) : ExcelUiState
     data class Error(val message: String) : ExcelUiState
 }
@@ -360,21 +361,64 @@ class ExcelViewModel(
         _uiState.value = currentState.copy(formulaInput = "=$snippet()")
     }
 
+    fun consumeSaveStatus() {
+        _uiState.update { current ->
+            (current as? ExcelUiState.Success)?.copy(saveStatus = null) ?: current
+        }
+    }
+
+    fun consumeSaveAsPrompt() {
+        _uiState.update { current ->
+            (current as? ExcelUiState.Success)?.copy(needsSaveAsPrompt = false) ?: current
+        }
+    }
+
     fun saveSpreadsheet() {
         val currentState = _uiState.value as? ExcelUiState.Success ?: return
         val docToSave = currentState.document
+        if (docToSave.fileUri.contains("/opened_external_files/")) {
+            _uiState.update { current ->
+                (current as? ExcelUiState.Success)?.copy(
+                    needsSaveAsPrompt = true,
+                    saveStatus = "Choose where to save a copy"
+                ) ?: current
+            }
+            return
+        }
         viewModelScope.launch {
             val result = documentRepository.saveSpreadsheet(
                 Uri.parse(docToSave.fileUri),
                 docToSave
             )
-            val statusMsg = if (result.isSuccess) "Spreadsheet Saved!" else "Failed to Save Spreadsheet"
             _uiState.update { current ->
                 if (current is ExcelUiState.Success) {
-                    current.copy(saveStatus = statusMsg)
-                } else {
-                    current
-                }
+                    if (result.isSuccess) {
+                        current.copy(saveStatus = "Spreadsheet Saved!")
+                    } else {
+                        current.copy(needsSaveAsPrompt = true, saveStatus = "Choose destination to Save As")
+                    }
+                } else current
+            }
+        }
+    }
+
+    fun saveSpreadsheetAs(targetUri: Uri) {
+        val currentState = _uiState.value as? ExcelUiState.Success ?: return
+        val docToSave = currentState.document
+        viewModelScope.launch {
+            val result = documentRepository.saveSpreadsheet(targetUri, docToSave)
+            _uiState.update { current ->
+                if (current is ExcelUiState.Success) {
+                    if (result.isSuccess) {
+                        current.copy(
+                            document = current.document.copy(fileUri = targetUri.toString()),
+                            needsSaveAsPrompt = false,
+                            saveStatus = "Spreadsheet Saved!"
+                        )
+                    } else {
+                        current.copy(needsSaveAsPrompt = false, saveStatus = "Failed to Save Spreadsheet")
+                    }
+                } else current
             }
         }
     }

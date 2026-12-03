@@ -273,6 +273,32 @@ class PdfViewModel(
         }
     }
 
+    fun clearStatusMessage() {
+        _uiState.update { state ->
+            (state as? PdfUiState.Success)?.copy(statusMessage = null) ?: state
+        }
+    }
+
+    fun saveAnnotatedPdfAs(targetUri: Uri, onComplete: ((Boolean) -> Unit)? = null) {
+        val currentState = _uiState.value as? PdfUiState.Success ?: run {
+            onComplete?.invoke(false)
+            return
+        }
+        viewModelScope.launch {
+            val result = documentRepository.saveAnnotatedPdfAs(
+                sourceUri = currentState.uri,
+                targetUri = targetUri,
+                annotations = currentState.annotations
+            )
+            _uiState.update { state ->
+                (state as? PdfUiState.Success)?.copy(
+                    statusMessage = if (result.isSuccess) "PDF Saved!" else "Failed to save PDF: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
+                ) ?: state
+            }
+            onComplete?.invoke(result.isSuccess)
+        }
+    }
+
     fun toggleSearch(active: Boolean? = null) {
         val currentState = _uiState.value as? PdfUiState.Success ?: return
         val newActive = active ?: !currentState.isSearchActive

@@ -1816,7 +1816,13 @@ class WordEngine(private val context: Context) {
             val docXmlContent = buildDocumentXml(document).toByteArray(Charsets.UTF_8)
             var existingZipCopied = false
 
-            val existingStream = openInputStreamRobust(uri)
+            // Read original archive from document.fileUri first (important for Save As / SAF destinations
+            // where target `uri` is newly created and 0 bytes), falling back to `uri` if needed.
+            val sourceUri = document.fileUri.takeIf { it.isNotBlank() }?.let {
+                try { Uri.parse(it) } catch (_: Exception) { null }
+            } ?: uri
+            val existingStream = openInputStreamRobust(sourceUri)
+                ?: if (sourceUri != uri) openInputStreamRobust(uri) else null
             if (existingStream != null) {
                 try {
                     val tempSource = File.createTempFile("docx_src_", ".tmp", context.cacheDir)
@@ -1958,13 +1964,14 @@ class WordEngine(private val context: Context) {
                                 if (run.style.isBold || (p.isHeader && !run.style.isBold)) sb.append("<w:b/>")
                                 if (run.style.isItalic) sb.append("<w:i/>")
                                 if (run.style.isUnderline) sb.append("""<w:u w:val="single"/>""")
-                                val effectiveFontSize = if (p.isHeader) {
-                                    when (p.headerLevel) {
-                                        1 -> 24f
-                                        2 -> 20f
-                                        else -> 18f
-                                    }
-                                } else run.style.fontSizeSp
+                                val effectiveFontSize = run.style.fontSizeSp.takeIf { it > 0f }
+                                    ?: if (p.isHeader) {
+                                        when (p.headerLevel) {
+                                            1 -> 24f
+                                            2 -> 20f
+                                            else -> 18f
+                                        }
+                                    } else 16f
                                 val halfPts = (effectiveFontSize * 2).toInt()
                                 if (halfPts > 0) sb.append("""<w:sz w:val="$halfPts"/>""")
                                 val colorHex = run.style.fontColorHex.removePrefix("#")

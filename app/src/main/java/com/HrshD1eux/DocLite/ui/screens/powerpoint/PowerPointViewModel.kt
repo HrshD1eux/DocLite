@@ -22,7 +22,8 @@ sealed interface PowerPointUiState {
         val document: PresentationDocument,
         val activeSlideIndex: Int = 0,
         val isEditing: Boolean = false,
-        val saveStatus: String? = null
+        val saveStatus: String? = null,
+        val needsSaveAsPrompt: Boolean = false
     ) : PowerPointUiState
     data class Error(val message: String) : PowerPointUiState
 }
@@ -140,17 +141,52 @@ class PowerPointViewModel(
         }
     }
 
+    fun consumeSaveStatus() {
+        val current = _uiState.value as? PowerPointUiState.Success ?: return
+        _uiState.value = current.copy(saveStatus = null)
+    }
+
+    fun consumeSaveAsPrompt() {
+        val current = _uiState.value as? PowerPointUiState.Success ?: return
+        _uiState.value = current.copy(needsSaveAsPrompt = false)
+    }
+
     fun savePresentation() {
         val currentState = _uiState.value as? PowerPointUiState.Success ?: return
+        if (currentState.document.fileUri.contains("/opened_external_files/")) {
+            _uiState.value = currentState.copy(
+                needsSaveAsPrompt = true,
+                saveStatus = "Choose where to save a copy"
+            )
+            return
+        }
         viewModelScope.launch {
             val result = documentRepository.savePresentation(
                 Uri.parse(currentState.document.fileUri),
                 currentState.document
             )
+            val latest = _uiState.value as? PowerPointUiState.Success ?: return@launch
             if (result.isSuccess) {
-                _uiState.value = currentState.copy(saveStatus = "Presentation Saved!")
+                _uiState.value = latest.copy(saveStatus = "Presentation Saved!")
             } else {
-                _uiState.value = currentState.copy(saveStatus = "Failed to Save Presentation")
+                _uiState.value = latest.copy(needsSaveAsPrompt = true, saveStatus = "Choose destination to Save As")
+            }
+        }
+    }
+
+    fun savePresentationAs(targetUri: Uri) {
+        val currentState = _uiState.value as? PowerPointUiState.Success ?: return
+        viewModelScope.launch {
+            val result = documentRepository.savePresentation(targetUri, currentState.document)
+            val latest = _uiState.value as? PowerPointUiState.Success ?: return@launch
+            _uiState.value = if (result.isSuccess) {
+                latest.copy(
+                    document = latest.document.copy(fileUri = targetUri.toString()),
+                    needsSaveAsPrompt = false,
+                    saveStatus = "Presentation Saved!"
+                )
+            } else {
+                latest.copy(needsSaveAsPrompt = false, saveStatus = "Failed to Save Presentation")
             }
         }
     }

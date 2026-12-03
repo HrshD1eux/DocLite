@@ -1,14 +1,20 @@
 package com.HrshD1eux.DocLite.ui.screens.word
 
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import java.io.File
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontFamily
+import androidx.core.content.FileProvider
 import androidx.core.graphics.ColorUtils
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,8 +27,6 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.ui.input.pointer.positionChanged
 import kotlin.math.abs
 
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,11 +45,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.FormatAlignLeft
@@ -55,6 +60,7 @@ import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
@@ -69,8 +75,13 @@ import androidx.compose.material.icons.filled.FormatSize
 import androidx.compose.material.icons.filled.FormatUnderlined
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.SaveAs
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
@@ -104,6 +115,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -116,13 +128,21 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -132,10 +152,13 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.HrshD1eux.DocLite.core.utils.DocumentPrintHelper
 import com.HrshD1eux.DocLite.models.Paragraph
 import com.HrshD1eux.DocLite.models.TextAlignment
 import com.HrshD1eux.DocLite.models.WordBodyElement
 import com.HrshD1eux.DocLite.models.WordTable
+import com.HrshD1eux.DocLite.office.word.WordPdfExporter
+import kotlinx.coroutines.launch
 
 private data class TableCellEditTarget(
     val elementIndex: Int,
@@ -152,32 +175,79 @@ fun WordEditorScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val clipboardManager = LocalClipboardManager.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
     var showRenameDialog by remember { mutableStateOf(false) }
     var showUnsavedDialog by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showSelectAllDialog by remember { mutableStateOf(false) }
+    var fullDocSelectText by remember { mutableStateOf("") }
     var renameInput by remember { mutableStateOf("") }
     var editingCell by remember { mutableStateOf<TableCellEditTarget?>(null) }
     var cellEditText by remember { mutableStateOf("") }
     var a4PrintMode by rememberSaveable { mutableStateOf(true) }
     var zoomScale by rememberSaveable { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var isExportingPdf by remember { mutableStateOf(false) }
     val fitToScreen = !a4PrintMode
+
+    val successState = state as? WordUiState.Success
+
+    val saveAsDocxLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    ) { targetUri ->
+        if (targetUri != null) {
+            val chosenName = com.HrshD1eux.DocLite.core.utils.UriResolver.getDisplayName(context, targetUri)
+            viewModel.saveDocumentAs(targetUri, chosenName)
+        }
+    }
+
+    val exportPdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { targetUri ->
+        val doc = successState?.document
+        if (targetUri != null && doc != null) {
+            isExportingPdf = true
+            scope.launch {
+                val exporter = WordPdfExporter(context)
+                val res = exporter.exportToPdfUri(doc, targetUri, successState.readerFontScale)
+                isExportingPdf = false
+                if (res.isSuccess) {
+                    viewModel.setSaveStatusMessage("Exported as PDF successfully!")
+                } else {
+                    viewModel.setSaveStatusMessage("PDF export failed: ${res.exceptionOrNull()?.message ?: "Unknown error"}")
+                }
+            }
+        }
+    }
 
     LaunchedEffect(fileUri) {
         viewModel.loadDocument(fileUri)
     }
 
-    LaunchedEffect((state as? WordUiState.Success)?.saveStatus) {
-        val status = (state as? WordUiState.Success)?.saveStatus
+    LaunchedEffect(successState?.saveStatus) {
+        val status = successState?.saveStatus
         if (status != null) {
             snackbarHostState.showSnackbar(status)
+            viewModel.consumeSaveStatus()
         }
     }
 
-    val successState = state as? WordUiState.Success
-    val hasUnsavedChanges = successState?.canUndo == true
+    LaunchedEffect(successState?.needsSaveAsPrompt) {
+        if (successState?.needsSaveAsPrompt == true) {
+            viewModel.consumeSaveAsPrompt()
+            val baseName = successState.document.title
+                .replace(Regex("\\.doc$", RegexOption.IGNORE_CASE), ".docx")
+                .let { if (it.endsWith(".docx", ignoreCase = true)) it else "$it.docx" }
+            saveAsDocxLauncher.launch(baseName)
+        }
+    }
+
+    val hasUnsavedChanges = successState?.isModified == true
 
     BackHandler {
         if (hasUnsavedChanges) {
@@ -191,7 +261,7 @@ fun WordEditorScreen(
         AlertDialog(
             onDismissRequest = { showUnsavedDialog = false },
             title = { Text("Unsaved Changes") },
-            text = { Text("You have unsaved changes in this document. Do you want to discard them and exit?") },
+            text = { Text("You have unsaved changes in this document. Save before exiting?") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -205,12 +275,58 @@ fun WordEditorScreen(
             dismissButton = {
                 TextButton(
                     onClick = {
-                        viewModel.saveDocument()
-                        showUnsavedDialog = false
-                        onBack()
+                        viewModel.saveDocument { saved ->
+                            showUnsavedDialog = false
+                            if (saved) {
+                                onBack()
+                            }
+                        }
                     }
                 ) {
                     Text("Save & Exit")
+                }
+            }
+        )
+    }
+
+    if (showSelectAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showSelectAllDialog = false },
+            title = { Text("Full Document Text") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 160.dp, max = 420.dp)
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow, RoundedCornerShape(8.dp))
+                        .padding(12.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = fullDocSelectText.ifEmpty { "(Empty document)" },
+                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        clipboardManager.setText(AnnotatedString(fullDocSelectText))
+                        showSelectAllDialog = false
+                        viewModel.setSaveStatusMessage("All document text copied to clipboard")
+                    }
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Copy All")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSelectAllDialog = false }) {
+                    Text("Close")
                 }
             }
         )
@@ -335,12 +451,110 @@ fun WordEditorScreen(
                                 contentDescription = if (successState.isEditing) "View Mode" else "Edit Mode"
                             )
                         }
-                        IconButton(onClick = viewModel::saveDocument) {
-                            Icon(
-                                Icons.Default.Save,
-                                contentDescription = "Save Document",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
+                        IconButton(
+                            onClick = { viewModel.saveDocument() },
+                            enabled = !successState.isSaving
+                        ) {
+                            if (successState.isSaving || isExportingPdf) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Default.Save,
+                                    contentDescription = "Save Document",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        Box {
+                            IconButton(onClick = { showOverflowMenu = true }) {
+                                Icon(
+                                    Icons.Default.MoreVert,
+                                    contentDescription = "Document Options"
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Print Document") },
+                                    leadingIcon = { Icon(Icons.Default.Print, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        scope.launch {
+                                            val res = DocumentPrintHelper.printWordDocument(
+                                                context = context,
+                                                document = successState.document,
+                                                fontScale = successState.readerFontScale
+                                            )
+                                            if (res.isFailure) {
+                                                viewModel.setSaveStatusMessage("Print failed: ${res.exceptionOrNull()?.message ?: "Error"}")
+                                            }
+                                        }
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Export as PDF") },
+                                    leadingIcon = { Icon(Icons.Default.PictureAsPdf, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        val pdfName = successState.document.title
+                                            .substringBeforeLast(".")
+                                            .ifBlank { "Document" } + ".pdf"
+                                        exportPdfLauncher.launch(pdfName)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Share as PDF") },
+                                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        isExportingPdf = true
+                                        scope.launch {
+                                            val safeTitle = successState.document.title
+                                                .substringBeforeLast(".")
+                                                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                                                .ifBlank { "document" }
+                                            val outFile = File(context.cacheDir, "${safeTitle}_export.pdf")
+                                            val exporter = WordPdfExporter(context)
+                                            val ok = exporter.exportToPdfFile(successState.document, outFile, successState.readerFontScale)
+                                            isExportingPdf = false
+                                            if (ok) {
+                                                shareWordPdfFile(context, outFile, "$safeTitle.pdf")
+                                            } else {
+                                                viewModel.setSaveStatusMessage("Failed to generate PDF for sharing")
+                                            }
+                                        }
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Save As (.docx)") },
+                                    leadingIcon = { Icon(Icons.Default.SaveAs, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        val docxName = successState.document.title
+                                            .replace(Regex("\\.doc$", RegexOption.IGNORE_CASE), ".docx")
+                                            .let { if (it.endsWith(".docx", ignoreCase = true)) it else "$it.docx" }
+                                        saveAsDocxLauncher.launch(docxName)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Select All Text") },
+                                    leadingIcon = { Icon(Icons.Default.SelectAll, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        if (successState.isEditing) {
+                                            viewModel.toggleSelectAllMode(true)
+                                        } else {
+                                            fullDocSelectText = viewModel.getFullDocumentPlainText()
+                                            showSelectAllDialog = true
+                                        }
+                                    }
+                                )
+                            }
                         }
                     }
                 },
@@ -415,7 +629,7 @@ fun WordEditorScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -425,33 +639,85 @@ fun WordEditorScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
-                            FilterChip(
-                                selected = a4PrintMode,
-                                onClick = {
-                                    a4PrintMode = !a4PrintMode
-                                    zoomScale = 1f
-                                    panOffset = Offset.Zero
-                                },
-                                label = {
-                                    Text(
-                                        if (a4PrintMode) "A4 Mode" else "Flow Mode",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = if (a4PrintMode) Icons.Default.AspectRatio else Icons.Default.FitScreen,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                ),
-                                modifier = Modifier.height(32.dp)
-                            )
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                // Reader Font Size Controls (Available in View Mode without entering Edit)
+                                if (!uiState.isEditing) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(16.dp))
+                                            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+                                            .padding(horizontal = 4.dp)
+                                    ) {
+                                        IconButton(
+                                            onClick = { viewModel.adjustReaderFontScale(-0.1f) },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(Icons.Default.Remove, contentDescription = "Decrease Text Size", modifier = Modifier.size(14.dp))
+                                        }
+                                        Text(
+                                            text = "${(uiState.readerFontScale * 100).toInt()}%",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            modifier = Modifier
+                                                .clickable { viewModel.resetReaderFontScale() }
+                                                .padding(horizontal = 3.dp)
+                                        )
+                                        IconButton(
+                                            onClick = { viewModel.adjustReaderFontScale(0.1f) },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(Icons.Default.Add, contentDescription = "Increase Text Size", modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+
+                                    IconButton(
+                                        onClick = {
+                                            fullDocSelectText = viewModel.getFullDocumentPlainText()
+                                            showSelectAllDialog = true
+                                        },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.SelectAll,
+                                            contentDescription = "Select All Text",
+                                            modifier = Modifier.size(18.dp),
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+
+                                FilterChip(
+                                    selected = a4PrintMode,
+                                    onClick = {
+                                        a4PrintMode = !a4PrintMode
+                                        zoomScale = 1f
+                                        panOffset = Offset.Zero
+                                    },
+                                    label = {
+                                        Text(
+                                            if (a4PrintMode) "A4 Mode" else "Flow Mode",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (a4PrintMode) Icons.Default.AspectRatio else Icons.Default.FitScreen,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                    ),
+                                    modifier = Modifier.height(30.dp)
+                                )
+                            }
                         }
                     }
 
@@ -461,6 +727,43 @@ fun WordEditorScreen(
                             uiState = uiState,
                             viewModel = viewModel
                         )
+
+                        if (uiState.isSelectAllMode) {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "All document text selected — font size & formatting apply globally",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            clipboardManager.setText(AnnotatedString(viewModel.getFullDocumentPlainText()))
+                                            viewModel.setSaveStatusMessage("All document text copied")
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Copy All", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                                    }
+                                    TextButton(
+                                        onClick = { viewModel.toggleSelectAllMode(false) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Done", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     Box(
@@ -566,55 +869,79 @@ fun WordEditorScreen(
                                         elevation = CardDefaults.cardElevation(defaultElevation = 4.dp),
                                         border = BorderStroke(0.75.dp, Color(0xFFCBD5E1))
                                     ) {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 14.dp, vertical = 20.dp)
-                                        ) {
-                                            for (indexedElem in page.elements) {
-                                                DocumentElementView(
-                                                    indexedElem = indexedElem,
-                                                    pageNumber = page.pageNumber,
-                                                    isEditing = uiState.isEditing,
-                                                    fitToScreen = false,
-                                                    activeElementIndex = uiState.activeElementIndex,
-                                                    canDeleteParagraph = uiState.document.paragraphs.size > 1,
-                                                    onCellClick = { rIdx, cIdx, text ->
-                                                        editingCell = TableCellEditTarget(indexedElem.globalIndex, rIdx, cIdx, text)
-                                                        cellEditText = text
-                                                    },
-                                                    onAddTableRow = { viewModel.addTableRow(indexedElem.globalIndex) },
-                                                    onDeleteTableRow = { rIdx -> viewModel.deleteTableRow(indexedElem.globalIndex, rIdx) },
-                                                    onDeletePageBreak = { viewModel.deletePageBreak(indexedElem.globalIndex) },
-                                                    onUpdateParagraphText = { newText -> viewModel.updateParagraphText(indexedElem.paragraphIndex, newText) },
-                                                    onSetActiveElement = { viewModel.setActiveElement(indexedElem.globalIndex) },
-                                                    onInsertParagraphAt = { viewModel.insertParagraphAt(indexedElem.paragraphIndex + 1) },
-                                                    onInsertTableBelow = { viewModel.insertTable(rows = 3, cols = 3, afterIndex = indexedElem.globalIndex) },
-                                                    onInsertPageBreakBelow = { viewModel.insertPageBreak(indexedElem.globalIndex) },
-                                                    onDuplicateParagraph = { viewModel.duplicateParagraph(indexedElem.globalIndex) },
-                                                    onDeleteParagraph = { viewModel.deleteParagraph(indexedElem.paragraphIndex) }
-                                                )
-                                                Spacer(modifier = Modifier.height(if (indexedElem.element is WordBodyElement.TableElement || indexedElem.element is WordBodyElement.ImageElement) 6.dp else 1.dp))
-                                            }
-
-                                            // A4 Page Footer (Subtle Centered Page Number)
-                                            Spacer(modifier = Modifier.weight(1f, fill = false))
-                                            Spacer(modifier = Modifier.height(16.dp))
-                                            HorizontalDivider(
-                                                modifier = Modifier.padding(bottom = 6.dp),
-                                                thickness = 0.5.dp,
-                                                color = Color.LightGray.copy(alpha = 0.25f)
-                                            )
-                                            Box(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                contentAlignment = Alignment.Center
+                                        val pageContent: @Composable () -> Unit = {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 14.dp, vertical = 20.dp)
                                             ) {
-                                                Text(
-                                                    text = "${page.pageNumber}",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = Color.Gray.copy(alpha = 0.6f)
+                                                val pageBlocks = remember(page.elements, uiState.isEditing) {
+                                                    if (uiState.isEditing) groupElementsIntoEditableBlocks(page.elements)
+                                                    else page.elements.map { DocRenderBlock.SingleElement(it) }
+                                                }
+                                                for (block in pageBlocks) {
+                                                    when (block) {
+                                                        is DocRenderBlock.ParagraphRunBlock -> {
+                                                            ContinuousParagraphBlockEditor(
+                                                                items = block.items,
+                                                                fontScale = uiState.readerFontScale,
+                                                                isSelectAllMode = uiState.isSelectAllMode,
+                                                                activeElementIndex = uiState.activeElementIndex,
+                                                                onUpdateBlock = { startIdx, endIdx, newText, cursorLine ->
+                                                                    viewModel.updateParagraphBlock(startIdx, endIdx, newText, cursorLine)
+                                                                },
+                                                                onSetActiveElement = { elemIdx ->
+                                                                    viewModel.setActiveElement(elemIdx)
+                                                                }
+                                                            )
+                                                            Spacer(modifier = Modifier.height(2.dp))
+                                                        }
+                                                        is DocRenderBlock.SingleElement -> {
+                                                            val indexedElem = block.item
+                                                            DocumentElementView(
+                                                                indexedElem = indexedElem,
+                                                                pageNumber = page.pageNumber,
+                                                                isEditing = uiState.isEditing,
+                                                                fitToScreen = false,
+                                                                fontScale = uiState.readerFontScale,
+                                                                onCellClick = { rIdx, cIdx, text ->
+                                                                    editingCell = TableCellEditTarget(indexedElem.globalIndex, rIdx, cIdx, text)
+                                                                    cellEditText = text
+                                                                },
+                                                                onAddTableRow = { viewModel.addTableRow(indexedElem.globalIndex) },
+                                                                onDeleteTableRow = { rIdx -> viewModel.deleteTableRow(indexedElem.globalIndex, rIdx) },
+                                                                onDeletePageBreak = { viewModel.deletePageBreak(indexedElem.globalIndex) }
+                                                            )
+                                                            Spacer(modifier = Modifier.height(if (indexedElem.element is WordBodyElement.TableElement || indexedElem.element is WordBodyElement.ImageElement) 6.dp else 1.dp))
+                                                        }
+                                                    }
+                                                }
+
+                                                // A4 Page Footer (Subtle Centered Page Number)
+                                                Spacer(modifier = Modifier.weight(1f, fill = false))
+                                                Spacer(modifier = Modifier.height(16.dp))
+                                                HorizontalDivider(
+                                                    modifier = Modifier.padding(bottom = 6.dp),
+                                                    thickness = 0.5.dp,
+                                                    color = Color.LightGray.copy(alpha = 0.25f)
                                                 )
+                                                Box(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(
+                                                        text = "${page.pageNumber}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = Color.Gray.copy(alpha = 0.6f)
+                                                    )
+                                                }
                                             }
+                                        }
+
+                                        if (!uiState.isEditing) {
+                                            SelectionContainer { pageContent() }
+                                        } else {
+                                            pageContent()
                                         }
                                     }
                                 }
@@ -645,79 +972,109 @@ fun WordEditorScreen(
                             }
                         } else {
                             // Flow Mode (Seamless Mobile Reading / PC Word Web Layout)
-                            LazyColumn(
-                                modifier = Modifier
-                                    .widthIn(max = 680.dp)
-                                    .fillMaxSize()
-                                    .graphicsLayer {
-                                        scaleX = zoomScale
-                                        scaleY = zoomScale
-                                        translationX = panOffset.x
-                                        translationY = panOffset.y
-                                    }
-                                    .padding(horizontal = 16.dp),
-                                verticalArrangement = Arrangement.Top,
-                                contentPadding = PaddingValues(top = 12.dp, bottom = 120.dp)
-                            ) {
-                                for (page in pages) {
-                                    if (page.pageNumber > 1) {
-                                        item(key = "flow_break_${page.pageNumber}") {
-                                            FlowModePageBreak(pageNumber = page.pageNumber)
+                            val flowContent: @Composable () -> Unit = {
+                                LazyColumn(
+                                    modifier = Modifier
+                                        .widthIn(max = 680.dp)
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            scaleX = zoomScale
+                                            scaleY = zoomScale
+                                            translationX = panOffset.x
+                                            translationY = panOffset.y
+                                        }
+                                        .padding(horizontal = 16.dp),
+                                    verticalArrangement = Arrangement.Top,
+                                    contentPadding = PaddingValues(top = 12.dp, bottom = 120.dp)
+                                ) {
+                                    for (page in pages) {
+                                        if (page.pageNumber > 1) {
+                                            item(key = "flow_break_${page.pageNumber}") {
+                                                FlowModePageBreak(pageNumber = page.pageNumber)
+                                            }
+                                        }
+                                        val pageBlocks = if (uiState.isEditing) {
+                                            groupElementsIntoEditableBlocks(page.elements)
+                                        } else {
+                                            page.elements.map { DocRenderBlock.SingleElement(it) }
+                                        }
+                                        items(
+                                            items = pageBlocks,
+                                            key = { block ->
+                                                when (block) {
+                                                    is DocRenderBlock.ParagraphRunBlock -> "flow_block_${block.items.first().globalIndex}_${block.items.last().globalIndex}"
+                                                    is DocRenderBlock.SingleElement -> "flow_elem_${block.item.globalIndex}"
+                                                }
+                                            }
+                                        ) { block ->
+                                            when (block) {
+                                                is DocRenderBlock.ParagraphRunBlock -> {
+                                                    ContinuousParagraphBlockEditor(
+                                                        items = block.items,
+                                                        fontScale = uiState.readerFontScale,
+                                                        isSelectAllMode = uiState.isSelectAllMode,
+                                                        activeElementIndex = uiState.activeElementIndex,
+                                                        onUpdateBlock = { startIdx, endIdx, newText, cursorLine ->
+                                                            viewModel.updateParagraphBlock(startIdx, endIdx, newText, cursorLine)
+                                                        },
+                                                        onSetActiveElement = { elemIdx ->
+                                                            viewModel.setActiveElement(elemIdx)
+                                                        }
+                                                    )
+                                                    Spacer(modifier = Modifier.height(2.dp))
+                                                }
+                                                is DocRenderBlock.SingleElement -> {
+                                                    val indexedElem = block.item
+                                                    DocumentElementView(
+                                                        indexedElem = indexedElem,
+                                                        pageNumber = page.pageNumber,
+                                                        isEditing = uiState.isEditing,
+                                                        fitToScreen = true,
+                                                        fontScale = uiState.readerFontScale,
+                                                        onCellClick = { rIdx, cIdx, text ->
+                                                            editingCell = TableCellEditTarget(indexedElem.globalIndex, rIdx, cIdx, text)
+                                                            cellEditText = text
+                                                        },
+                                                        onAddTableRow = { viewModel.addTableRow(indexedElem.globalIndex) },
+                                                        onDeleteTableRow = { rIdx -> viewModel.deleteTableRow(indexedElem.globalIndex, rIdx) },
+                                                        onDeletePageBreak = { viewModel.deletePageBreak(indexedElem.globalIndex) }
+                                                    )
+                                                    Spacer(modifier = Modifier.height(if (indexedElem.element is WordBodyElement.TableElement || indexedElem.element is WordBodyElement.ImageElement) 8.dp else 2.dp))
+                                                }
+                                            }
                                         }
                                     }
-                                    items(
-                                        items = page.elements,
-                                        key = { item -> "flow_elem_${item.globalIndex}" }
-                                    ) { indexedElem ->
-                                        DocumentElementView(
-                                            indexedElem = indexedElem,
-                                            pageNumber = page.pageNumber,
-                                            isEditing = uiState.isEditing,
-                                            fitToScreen = true,
-                                            activeElementIndex = uiState.activeElementIndex,
-                                            canDeleteParagraph = uiState.document.paragraphs.size > 1,
-                                            onCellClick = { rIdx, cIdx, text ->
-                                                editingCell = TableCellEditTarget(indexedElem.globalIndex, rIdx, cIdx, text)
-                                                cellEditText = text
-                                            },
-                                            onAddTableRow = { viewModel.addTableRow(indexedElem.globalIndex) },
-                                            onDeleteTableRow = { rIdx -> viewModel.deleteTableRow(indexedElem.globalIndex, rIdx) },
-                                            onDeletePageBreak = { viewModel.deletePageBreak(indexedElem.globalIndex) },
-                                            onUpdateParagraphText = { newText -> viewModel.updateParagraphText(indexedElem.paragraphIndex, newText) },
-                                            onSetActiveElement = { viewModel.setActiveElement(indexedElem.globalIndex) },
-                                            onInsertParagraphAt = { viewModel.insertParagraphAt(indexedElem.paragraphIndex + 1) },
-                                            onInsertTableBelow = { viewModel.insertTable(rows = 3, cols = 3, afterIndex = indexedElem.globalIndex) },
-                                            onInsertPageBreakBelow = { viewModel.insertPageBreak(indexedElem.globalIndex) },
-                                            onDuplicateParagraph = { viewModel.duplicateParagraph(indexedElem.globalIndex) },
-                                            onDeleteParagraph = { viewModel.deleteParagraph(indexedElem.paragraphIndex) }
-                                        )
-                                        Spacer(modifier = Modifier.height(if (indexedElem.element is WordBodyElement.TableElement || indexedElem.element is WordBodyElement.ImageElement) 8.dp else 2.dp))
-                                    }
-                                }
 
-                                if (uiState.isEditing) {
-                                    item(key = "flow_add_para") {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(top = 20.dp),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Button(
-                                                onClick = viewModel::addParagraph,
-                                                colors = ButtonDefaults.buttonColors(
-                                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                                ),
-                                                shape = RoundedCornerShape(20.dp)
+                                    if (uiState.isEditing) {
+                                        item(key = "flow_add_para") {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(top = 20.dp),
+                                                contentAlignment = Alignment.Center
                                             ) {
-                                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                Text("Add Paragraph", style = MaterialTheme.typography.labelLarge)
+                                                Button(
+                                                    onClick = viewModel::addParagraph,
+                                                    colors = ButtonDefaults.buttonColors(
+                                                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                                    ),
+                                                    shape = RoundedCornerShape(20.dp)
+                                                ) {
+                                                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text("Add Paragraph", style = MaterialTheme.typography.labelLarge)
+                                                }
                                             }
                                         }
                                     }
                                 }
+                            }
+
+                            if (!uiState.isEditing) {
+                                SelectionContainer { flowContent() }
+                            } else {
+                                flowContent()
                             }
                         }
 
@@ -808,6 +1165,53 @@ private fun WordFormattingRibbon(
 
             RibbonDivider()
 
+            // Prominent Font Size Controls (A- / A+) immediately visible on first screen
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            ) {
+                IconButton(
+                    onClick = { viewModel.adjustFontSize(-2f) },
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(Icons.Default.Remove, contentDescription = "Decrease Font Size", modifier = Modifier.size(16.dp))
+                }
+                Text(
+                    text = "${uiState.fontSizeSp.toInt()}sp",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+                IconButton(
+                    onClick = { viewModel.adjustFontSize(2f) },
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "Increase Font Size", modifier = Modifier.size(16.dp))
+                }
+            }
+
+            // Select All Toggle Chip
+            FilterChip(
+                selected = uiState.isSelectAllMode,
+                onClick = { viewModel.toggleSelectAllMode() },
+                label = { Text("Select All", style = MaterialTheme.typography.labelMedium) },
+                leadingIcon = {
+                    Icon(
+                        Icons.Default.SelectAll,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                ),
+                modifier = Modifier.height(32.dp)
+            )
+
+            RibbonDivider()
+
             // Bold / Italic / Underline
             FormattingToggleButton(
                 icon = Icons.Default.FormatBold,
@@ -888,35 +1292,7 @@ private fun WordFormattingRibbon(
 
             RibbonDivider()
 
-            // Font Size Controls
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
-            ) {
-                IconButton(
-                    onClick = { viewModel.setFontSize(uiState.fontSizeSp - 2f) },
-                    modifier = Modifier.size(28.dp)
-                ) {
-                    Icon(Icons.Default.Remove, contentDescription = "Decrease Font Size", modifier = Modifier.size(16.dp))
-                }
-                Text(
-                    text = "${uiState.fontSizeSp.toInt()} sp",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
-                IconButton(
-                    onClick = { viewModel.setFontSize(uiState.fontSizeSp + 2f) },
-                    modifier = Modifier.size(28.dp)
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = "Increase Font Size", modifier = Modifier.size(16.dp))
-                }
-            }
-
-            RibbonDivider()
-
-            // Insert Table Action
+            // Insert Table & Page Break Actions
             Button(
                 onClick = { viewModel.insertTable(rows = 3, cols = 3) },
                 colors = ButtonDefaults.buttonColors(
@@ -930,6 +1306,21 @@ private fun WordFormattingRibbon(
                 Icon(Icons.Default.TableChart, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(4.dp))
                 Text("Table", style = MaterialTheme.typography.labelMedium)
+            }
+
+            Button(
+                onClick = { viewModel.insertPageBreak() },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                ),
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.height(32.dp)
+            ) {
+                Icon(Icons.Default.ContentCut, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Break", style = MaterialTheme.typography.labelMedium)
             }
         }
     }
@@ -966,159 +1357,219 @@ private fun FormattingToggleButton(
     }
 }
 
-@Composable
-private fun EditableParagraphRow(
-    paragraph: Paragraph,
-    elementIndex: Int,
-    paragraphIndex: Int,
-    isFocused: Boolean,
-    onTextChange: (String) -> Unit,
-    onFocus: () -> Unit,
-    onInsertBelow: () -> Unit,
-    onInsertTableBelow: () -> Unit,
-    onInsertPageBreakBelow: () -> Unit,
-    onDuplicate: () -> Unit,
-    onDelete: () -> Unit,
-    canDelete: Boolean
-) {
-    var menuExpanded by remember { mutableStateOf(false) }
+private sealed interface DocRenderBlock {
+    data class ParagraphRunBlock(val items: List<IndexedDocElement>) : DocRenderBlock
+    data class SingleElement(val item: IndexedDocElement) : DocRenderBlock
+}
 
-    val rawText = paragraph.getPlainText()
-    // Strip bullet prefix for editing view
-    val cleanText = if (paragraph.bulletPrefix != null && rawText.startsWith(paragraph.bulletPrefix)) {
-        rawText.removePrefix(paragraph.bulletPrefix)
-    } else {
-        rawText
+private fun groupElementsIntoEditableBlocks(elements: List<IndexedDocElement>): List<DocRenderBlock> {
+    val result = mutableListOf<DocRenderBlock>()
+    val currentRun = mutableListOf<IndexedDocElement>()
+
+    fun flushRun() {
+        if (currentRun.isNotEmpty()) {
+            result.add(DocRenderBlock.ParagraphRunBlock(currentRun.toList()))
+            currentRun.clear()
+        }
     }
 
-    val primaryRun = paragraph.runs.firstOrNull()
-    val isBold = paragraph.runs.any { it.style.isBold } || paragraph.isHeader
-    val isItalic = paragraph.runs.any { it.style.isItalic }
-    val isUnderline = paragraph.runs.any { it.style.isUnderline }
-    val fontSizeSp = if (paragraph.isHeader) {
-        when (paragraph.headerLevel) {
-            1 -> 24f
-            2 -> 20f
-            else -> 18f
-        }
-    } else {
-        primaryRun?.style?.fontSizeSp ?: 16f
-    }
-    val fontColor = primaryRun?.style?.getComposeColor() ?: MaterialTheme.colorScheme.onSurface
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(
-                if (isFocused) {
-                    Modifier
-                        .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
-                        .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
-                } else {
-                    Modifier
-                }
-            )
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.Top
-    ) {
-        // Bullet marker if active
-        if (paragraph.bulletPrefix != null) {
-            Text(
-                text = "• ",
-                color = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.Bold,
-                fontSize = fontSizeSp.sp,
-                modifier = Modifier.padding(end = 4.dp, top = 2.dp)
-            )
-        }
-
-        // Clean, authentic inline text editing using BasicTextField
-        BasicTextField(
-            value = cleanText,
-            onValueChange = { newContent ->
-                val reconstructed = if (paragraph.bulletPrefix != null) "${paragraph.bulletPrefix}$newContent" else newContent
-                onTextChange(reconstructed)
-            },
-            modifier = Modifier
-                .weight(1f)
-                .testTag("word_p_input_$paragraphIndex")
-                .onFocusChanged { focusState ->
-                    if (focusState.isFocused) onFocus()
-                },
-            textStyle = TextStyle(
-                color = fontColor,
-                fontSize = fontSizeSp.sp,
-                fontWeight = if (isBold) FontWeight.Bold else FontWeight.Normal,
-                fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
-                textDecoration = if (isUnderline) TextDecoration.Underline else TextDecoration.None,
-                textAlign = paragraph.alignment.toComposeTextAlign(),
-                lineHeight = (fontSizeSp * 1.35f).sp
-            ),
-            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary)
-        )
-
-        // Contextual action menu button (visible when focused or tapped)
-        Box {
-            IconButton(
-                onClick = { menuExpanded = true },
-                modifier = Modifier.size(28.dp)
-            ) {
-                Icon(
-                    Icons.Default.MoreVert,
-                    contentDescription = "Paragraph Options",
-                    modifier = Modifier.size(16.dp),
-                    tint = if (isFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                )
+    for (item in elements) {
+        val elem = item.element
+        if (elem is WordBodyElement.ParagraphElement) {
+            if (elem.paragraph.hasPageBreakBefore) {
+                flushRun()
+                result.add(DocRenderBlock.SingleElement(item))
+            } else {
+                currentRun.add(item)
             }
+        } else {
+            flushRun()
+            result.add(DocRenderBlock.SingleElement(item))
+        }
+    }
+    flushRun()
+    return result
+}
 
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false }
-            ) {
-                DropdownMenuItem(
-                    text = { Text("Insert Paragraph Below") },
-                    leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
-                    onClick = {
-                        menuExpanded = false
-                        onInsertBelow()
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text("Insert Table Below") },
-                    leadingIcon = { Icon(Icons.Default.TableChart, contentDescription = null) },
-                    onClick = {
-                        menuExpanded = false
-                        onInsertTableBelow()
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text("Insert Page Break Below") },
-                    leadingIcon = { Icon(Icons.Default.ContentCut, contentDescription = null) },
-                    onClick = {
-                        menuExpanded = false
-                        onInsertPageBreakBelow()
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text("Duplicate") },
-                    leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
-                    onClick = {
-                        menuExpanded = false
-                        onDuplicate()
-                    }
-                )
-                if (canDelete) {
-                    DropdownMenuItem(
-                        text = { Text("Delete Paragraph", color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
-                        onClick = {
-                            menuExpanded = false
-                            onDelete()
+private class StyledParagraphBlockVisualTransformation(
+    private val paragraphs: List<Paragraph>,
+    private val fontScale: Float
+) : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val rawText = text.text
+        val styled = buildAnnotatedString {
+            append(rawText)
+            var lineStart = 0
+            var lineIndex = 0
+            while (lineStart <= rawText.length) {
+                val nextNl = rawText.indexOf('\n', lineStart)
+                val lineEnd = if (nextNl == -1) rawText.length else nextNl
+                val paraSpanEnd = if (nextNl == -1) lineEnd else nextNl + 1
+
+                val p = paragraphs.getOrNull(lineIndex) ?: paragraphs.lastOrNull() ?: Paragraph()
+                val primaryRun = p.runs.firstOrNull()
+                val maxFontSize = p.runs.maxOfOrNull { it.style.fontSizeSp } ?: 12f
+                val isTitleOrHeading = p.isHeader || p.headerLevel > 0 ||
+                    (maxFontSize >= 20f && p.alignment == TextAlignment.CENTER)
+
+                val effectiveSp = ((primaryRun?.style?.fontSizeSp?.takeIf { it > 0f }
+                    ?: if (p.isHeader) {
+                        when (p.headerLevel) {
+                            1 -> 24f
+                            2 -> 20f
+                            else -> 18f
                         }
+                    } else 16f) * fontScale).coerceIn(8f, 72f)
+
+                if (lineStart < paraSpanEnd) {
+                    val lineHeightSp = when {
+                        p.isHeader -> (effectiveSp * 1.25f).sp
+                        maxFontSize >= 18f -> (effectiveSp * 1.3f).sp
+                        lineEnd == lineStart -> 12.sp
+                        else -> (effectiveSp * 1.35f).coerceAtLeast(18f).sp
+                    }
+                    addStyle(
+                        ParagraphStyle(
+                            textAlign = p.alignment.toComposeTextAlign(),
+                            lineHeight = lineHeightSp
+                        ),
+                        lineStart,
+                        paraSpanEnd
                     )
                 }
+
+                if (lineStart < lineEnd) {
+                    val rawColor = primaryRun?.style?.getComposeColor() ?: Color(0xFF1C1B1F)
+                    val runColor = if (isTitleOrHeading && (rawColor == Color(0xFF1C1B1F) || rawColor == Color.Black || rawColor == Color(0xFF1E293B))) {
+                        Color(0xFF1F497D)
+                    } else {
+                        rawColor
+                    }
+                    val isBold = p.runs.any { it.style.isBold } || p.isHeader || isTitleOrHeading
+                    val isItalic = p.runs.any { it.style.isItalic }
+                    val isUnderline = p.runs.any { it.style.isUnderline }
+                    addStyle(
+                        SpanStyle(
+                            color = runColor,
+                            fontSize = effectiveSp.sp,
+                            fontWeight = if (isBold) FontWeight.Bold else FontWeight.Normal,
+                            fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                            textDecoration = if (isUnderline) TextDecoration.Underline else TextDecoration.None
+                        ),
+                        lineStart,
+                        lineEnd
+                    )
+                }
+
+                if (nextNl == -1) break
+                lineStart = nextNl + 1
+                lineIndex++
             }
         }
+        return TransformedText(styled, OffsetMapping.Identity)
+    }
+}
+
+/**
+ * Seamless borderless document block editor for consecutive paragraphs.
+ * Eliminates isolated text boxes so typing, selection handles, Enter/Backspace merging,
+ * and Select All behave naturally like a real document.
+ */
+@Composable
+private fun ContinuousParagraphBlockEditor(
+    items: List<IndexedDocElement>,
+    fontScale: Float,
+    isSelectAllMode: Boolean,
+    activeElementIndex: Int,
+    onUpdateBlock: (startBodyIndex: Int, endBodyIndex: Int, newBlockText: String, cursorLine: Int) -> Unit,
+    onSetActiveElement: (elemIndex: Int) -> Unit
+) {
+    if (items.isEmpty()) return
+    val startBodyIdx = items.first().globalIndex
+    val endBodyIdx = items.last().globalIndex
+    val paragraphs = remember(items) {
+        items.mapNotNull { (it.element as? WordBodyElement.ParagraphElement)?.paragraph }
+    }
+    val joinedText = remember(paragraphs) {
+        paragraphs.joinToString("\n") { it.getPlainText() }
+    }
+
+    var textFieldValue by remember(startBodyIdx, endBodyIdx) {
+        mutableStateOf(TextFieldValue(joinedText))
+    }
+    var isFocusedBlock by remember { mutableStateOf(false) }
+
+    LaunchedEffect(joinedText) {
+        if (textFieldValue.text != joinedText) {
+            val selStart = textFieldValue.selection.start.coerceIn(0, joinedText.length)
+            val selEnd = textFieldValue.selection.end.coerceIn(0, joinedText.length)
+            textFieldValue = textFieldValue.copy(text = joinedText, selection = TextRange(selStart, selEnd))
+        }
+    }
+
+    LaunchedEffect(isSelectAllMode, isFocusedBlock, activeElementIndex) {
+        val blockContainsActive = activeElementIndex in startBodyIdx..endBodyIdx
+        if (isSelectAllMode && (isFocusedBlock || blockContainsActive)) {
+            textFieldValue = textFieldValue.copy(selection = TextRange(0, textFieldValue.text.length))
+        }
+    }
+
+    val visualTransformation = remember(paragraphs, fontScale) {
+        StyledParagraphBlockVisualTransformation(paragraphs, fontScale)
+    }
+
+    val firstParaIdx = items.first().paragraphIndex
+
+    BasicTextField(
+        value = textFieldValue,
+        onValueChange = { updated ->
+            textFieldValue = updated
+            val cursorPos = updated.selection.start.coerceIn(0, updated.text.length)
+            val cursorLine = updated.text.substring(0, cursorPos).count { it == '\n' }
+            if (updated.text != joinedText) {
+                onUpdateBlock(startBodyIdx, endBodyIdx, updated.text, cursorLine)
+            } else {
+                val targetGlobal = (startBodyIdx + cursorLine).coerceIn(startBodyIdx, endBodyIdx)
+                onSetActiveElement(targetGlobal)
+            }
+        },
+        visualTransformation = visualTransformation,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("word_p_input_$firstParaIdx")
+            .onFocusChanged { focusState ->
+                isFocusedBlock = focusState.isFocused
+                if (focusState.isFocused) {
+                    val cursorPos = textFieldValue.selection.start.coerceIn(0, textFieldValue.text.length)
+                    val cursorLine = textFieldValue.text.substring(0, cursorPos).count { it == '\n' }
+                    onSetActiveElement((startBodyIdx + cursorLine).coerceIn(startBodyIdx, endBodyIdx))
+                }
+            },
+        textStyle = TextStyle(
+            color = Color(0xFF1C1B1F),
+            fontSize = (14f * fontScale).sp
+        ),
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary)
+    )
+}
+
+private fun shareWordPdfFile(context: Context, pdfFile: File, displayTitle: String) {
+    try {
+        val shareUri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            pdfFile
+        )
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, shareUri)
+            putExtra(Intent.EXTRA_SUBJECT, displayTitle)
+            clipData = ClipData.newRawUri("pdf", shareUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "Share PDF"))
+    } catch (e: Exception) {
+        e.printStackTrace()
     }
 }
 
@@ -1228,97 +1679,47 @@ private fun DocumentElementView(
     pageNumber: Int,
     isEditing: Boolean,
     fitToScreen: Boolean,
-    activeElementIndex: Int,
-    canDeleteParagraph: Boolean,
+    fontScale: Float = 1.0f,
     onCellClick: (rIdx: Int, cIdx: Int, text: String) -> Unit,
     onAddTableRow: () -> Unit,
     onDeleteTableRow: (rIdx: Int) -> Unit,
-    onDeletePageBreak: () -> Unit,
-    onUpdateParagraphText: (newText: String) -> Unit,
-    onSetActiveElement: () -> Unit,
-    onInsertParagraphAt: () -> Unit,
-    onInsertTableBelow: () -> Unit,
-    onInsertPageBreakBelow: () -> Unit,
-    onDuplicateParagraph: () -> Unit,
-    onDeleteParagraph: () -> Unit
+    onDeletePageBreak: () -> Unit
 ) {
-    val elemIndex = indexedElem.globalIndex
-    val currentPIndex = indexedElem.paragraphIndex
     val element = indexedElem.element
 
-    if (isEditing) {
-        when (element) {
-            is WordBodyElement.PageBreakElement -> {
-                PageBreakCutDivider(
-                    pageNumber = pageNumber,
-                    isEditing = true,
-                    onDelete = onDeletePageBreak
-                )
-            }
-            is WordBodyElement.ParagraphElement -> {
-                val isFocused = activeElementIndex == elemIndex
-                if (element.paragraph.hasPageBreakBefore) {
-                    PageBreakCutDivider(pageNumber = 0, isEditing = true)
-                }
-                EditableParagraphRow(
-                    paragraph = element.paragraph,
-                    elementIndex = elemIndex,
-                    paragraphIndex = currentPIndex,
-                    isFocused = isFocused,
-                    onTextChange = onUpdateParagraphText,
-                    onFocus = onSetActiveElement,
-                    onInsertBelow = onInsertParagraphAt,
-                    onInsertTableBelow = onInsertTableBelow,
-                    onInsertPageBreakBelow = onInsertPageBreakBelow,
-                    onDuplicate = onDuplicateParagraph,
-                    onDelete = onDeleteParagraph,
-                    canDelete = canDeleteParagraph
-                )
-            }
-            is WordBodyElement.TableElement -> {
-                InteractiveTableCard(
-                    table = element.table,
-                    isEditing = true,
-                    fitToScreen = fitToScreen,
-                    onCellClick = onCellClick,
-                    onAddRow = onAddTableRow,
-                    onDeleteRow = onDeleteTableRow
-                )
-            }
-            is WordBodyElement.ImageElement -> {
-                DocumentImageItem(element = element, fitToScreen = fitToScreen)
-            }
+    when (element) {
+        is WordBodyElement.PageBreakElement -> {
+            PageBreakCutDivider(
+                pageNumber = pageNumber,
+                isEditing = isEditing,
+                onDelete = if (isEditing) onDeletePageBreak else null
+            )
         }
-    } else {
-        when (element) {
-            is WordBodyElement.PageBreakElement -> {
-                PageBreakCutDivider(
-                    pageNumber = pageNumber,
-                    isEditing = false
-                )
+        is WordBodyElement.ParagraphElement -> {
+            if (element.paragraph.hasPageBreakBefore) {
+                PageBreakCutDivider(pageNumber = 0, isEditing = isEditing)
             }
-            is WordBodyElement.ParagraphElement -> {
-                if (element.paragraph.hasPageBreakBefore) {
-                    PageBreakCutDivider(pageNumber = 0, isEditing = false)
-                }
-                ViewModeParagraph(paragraph = element.paragraph)
-            }
-            is WordBodyElement.TableElement -> {
-                InteractiveTableCard(
-                    table = element.table,
-                    isEditing = false,
-                    fitToScreen = fitToScreen
-                )
-            }
-            is WordBodyElement.ImageElement -> {
-                DocumentImageItem(element = element, fitToScreen = fitToScreen)
-            }
+            ViewModeParagraph(paragraph = element.paragraph, fontScale = fontScale)
+        }
+        is WordBodyElement.TableElement -> {
+            InteractiveTableCard(
+                table = element.table,
+                isEditing = isEditing,
+                fitToScreen = fitToScreen,
+                fontScale = fontScale,
+                onCellClick = if (isEditing) onCellClick else null,
+                onAddRow = if (isEditing) onAddTableRow else null,
+                onDeleteRow = if (isEditing) onDeleteTableRow else null
+            )
+        }
+        is WordBodyElement.ImageElement -> {
+            DocumentImageItem(element = element, fitToScreen = fitToScreen)
         }
     }
 }
 
 @Composable
-private fun ViewModeParagraph(paragraph: Paragraph) {
+private fun ViewModeParagraph(paragraph: Paragraph, fontScale: Float = 1.0f) {
     val maxFontSize = paragraph.runs.maxOfOrNull { it.style.fontSizeSp } ?: 12f
     val isTitleOrHeading = paragraph.isHeader || paragraph.headerLevel > 0 ||
         (maxFontSize >= 20f && paragraph.alignment == TextAlignment.CENTER)
@@ -1337,17 +1738,19 @@ private fun ViewModeParagraph(paragraph: Paragraph) {
             } else {
                 rawColor
             }
+            val effectiveBaseSp = run.style.fontSizeSp.takeIf { it > 0f }
+                ?: if (paragraph.isHeader) {
+                    when (paragraph.headerLevel) {
+                        1 -> 24f
+                        2 -> 20f
+                        else -> 18f
+                    }
+                } else 14f
             val spanStyle = SpanStyle(
                 fontWeight = if (run.style.isBold || paragraph.isHeader || isTitleOrHeading) FontWeight.Bold else FontWeight.Normal,
                 fontStyle = if (run.style.isItalic) FontStyle.Italic else FontStyle.Normal,
                 textDecoration = if (run.style.isUnderline) TextDecoration.Underline else TextDecoration.None,
-                fontSize = if (paragraph.isHeader) {
-                    when (paragraph.headerLevel) {
-                        1 -> 24.sp
-                        2 -> 20.sp
-                        else -> 18.sp
-                    }
-                } else run.style.fontSizeSp.sp,
+                fontSize = (effectiveBaseSp * fontScale).coerceIn(8f, 72f).sp,
                 color = runColor
             )
             withStyle(spanStyle) {
@@ -1374,10 +1777,10 @@ private fun ViewModeParagraph(paragraph: Paragraph) {
                 }
             ),
         lineHeight = when {
-            paragraph.isHeader -> 28.sp
-            maxFontSize >= 18f -> (maxFontSize * 1.3f).sp
+            paragraph.isHeader -> (28f * fontScale).sp
+            maxFontSize >= 18f -> (maxFontSize * 1.3f * fontScale).sp
             isBlankPara -> 8.sp
-            else -> 18.sp
+            else -> (18f * fontScale).sp
         }
     )
 }
@@ -1446,6 +1849,7 @@ private fun InteractiveTableCard(
     table: WordTable,
     isEditing: Boolean,
     fitToScreen: Boolean = true,
+    fontScale: Float = 1.0f,
     onCellClick: ((rowIndex: Int, colIndex: Int, text: String) -> Unit)? = null,
     onAddRow: (() -> Unit)? = null,
     onDeleteRow: ((rowIndex: Int) -> Unit)? = null
@@ -1463,6 +1867,11 @@ private fun InteractiveTableCard(
                 .padding(vertical = 4.dp)
                 .background(Color(0xFFF6F8FA), RoundedCornerShape(4.dp))
                 .border(BorderStroke(0.5.dp, Color(0xFFD0D7DE)), RoundedCornerShape(4.dp))
+                .then(
+                    if (isEditing && onCellClick != null) {
+                        Modifier.clickable { onCellClick(0, 0, codeText) }
+                    } else Modifier
+                )
         ) {
             Box(
                 modifier = Modifier
@@ -1473,8 +1882,8 @@ private fun InteractiveTableCard(
                 Text(
                     text = codeText,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 10.5.sp,
-                    lineHeight = 15.sp,
+                    fontSize = (10.5f * fontScale).coerceIn(7f, 22f).sp,
+                    lineHeight = (15f * fontScale).coerceIn(10f, 30f).sp,
                     color = Color(0xFF1F2328)
                 )
             }
@@ -1611,8 +2020,8 @@ private fun InteractiveTableCard(
                                 PaddingValues(horizontal = 4.dp, vertical = if (isHeaderCell) 8.dp else 5.dp)
                             }
 
-                            val cellFontSize = if (numCols >= 5) 9.5.sp else if (numCols >= 4) 10.5.sp else 11.5.sp
-                            val cellLineHeight = if (numCols >= 5) 12.sp else if (numCols >= 4) 14.sp else 15.sp
+                            val cellFontSize = ((if (numCols >= 5) 9.5f else if (numCols >= 4) 10.5f else 11.5f) * fontScale).coerceIn(7f, 22f).sp
+                            val cellLineHeight = ((if (numCols >= 5) 12f else if (numCols >= 4) 14f else 15f) * fontScale).coerceIn(9f, 28f).sp
 
                             Box(
                                 modifier = cellModifier

@@ -129,5 +129,27 @@ class DocumentRepository(
     suspend fun deletePdfAnnotation(id: String) = withContext(Dispatchers.IO) {
         pdfAnnotationDao.deleteAnnotation(id)
     }
+
+    suspend fun saveAnnotatedPdfAs(
+        sourceUri: Uri,
+        targetUri: Uri,
+        annotations: List<PdfAnnotation>
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        try {
+            val exportedUri = pdfEngine.exportAnnotatedPdf(sourceUri, annotations)
+            val input = com.HrshD1eux.DocLite.core.utils.UriResolver.openInputStream(context, exportedUri)
+                ?: return@withContext Result.failure(java.io.IOException("Could not read PDF source"))
+            val output = com.HrshD1eux.DocLite.core.utils.UriResolver.openOutputStream(context, targetUri)
+                ?: return@withContext Result.failure(java.io.IOException("Could not open destination for writing"))
+            input.use { src ->
+                output.use { dst ->
+                    src.copyTo(dst)
+                }
+            }
+            Result.success(true)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
 }
 

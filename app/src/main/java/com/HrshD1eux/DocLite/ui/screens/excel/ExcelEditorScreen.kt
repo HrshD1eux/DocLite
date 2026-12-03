@@ -1,6 +1,8 @@
 package com.HrshD1eux.DocLite.ui.screens.excel
 
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,11 +43,16 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Functions
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Print
+import androidx.compose.material.icons.filled.SaveAs
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
@@ -67,9 +74,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -78,7 +87,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.HrshD1eux.DocLite.core.utils.DocumentPrintHelper
 import com.HrshD1eux.DocLite.models.Sheet
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -88,8 +99,19 @@ fun ExcelEditorScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+
+    val saveAsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    ) { targetUri ->
+        if (targetUri != null) {
+            viewModel.saveSpreadsheetAs(targetUri)
+        }
+    }
 
     LaunchedEffect(fileUri) {
         viewModel.loadSpreadsheet(fileUri)
@@ -99,6 +121,16 @@ fun ExcelEditorScreen(
         val status = (state as? ExcelUiState.Success)?.saveStatus
         if (status != null) {
             snackbarHostState.showSnackbar(status)
+            viewModel.consumeSaveStatus()
+        }
+    }
+
+    LaunchedEffect((state as? ExcelUiState.Success)?.needsSaveAsPrompt) {
+        val success = state as? ExcelUiState.Success
+        if (success?.needsSaveAsPrompt == true) {
+            viewModel.consumeSaveAsPrompt()
+            val baseName = success.document.title.substringBeforeLast(".").ifBlank { "Spreadsheet" } + ".xlsx"
+            saveAsLauncher.launch(baseName)
         }
     }
 
@@ -151,10 +183,45 @@ fun ExcelEditorScreen(
                             enabled = canSave
                         ) {
                             Icon(
-                                Icons.Default.Save, 
+                                Icons.Default.Save,
                                 contentDescription = "Save Spreadsheet",
                                 tint = if (canSave) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
                             )
+                        }
+                        Box {
+                            IconButton(onClick = { showOverflowMenu = true }) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "More Options")
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Print Sheet") },
+                                    leadingIcon = { Icon(Icons.Default.Print, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        scope.launch {
+                                            DocumentPrintHelper.printSpreadsheet(
+                                                context = context,
+                                                document = successState.document,
+                                                activeSheetIndex = successState.activeSheetIndex
+                                            )
+                                        }
+                                    }
+                                )
+                                if (canSave) {
+                                    DropdownMenuItem(
+                                        text = { Text("Save As (.xlsx)") },
+                                        leadingIcon = { Icon(Icons.Default.SaveAs, contentDescription = null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            val baseName = successState.document.title.substringBeforeLast(".").ifBlank { "Spreadsheet" } + ".xlsx"
+                                            saveAsLauncher.launch(baseName)
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
                 }

@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -65,6 +67,9 @@ import android.content.ClipData
 import androidx.compose.ui.unit.sp
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Print
+import androidx.compose.material.icons.filled.SaveAs
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ZoomOut
@@ -72,6 +77,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -197,6 +204,16 @@ fun PdfAnnotatorScreen(
         val msg = (state as? PdfUiState.Success)?.statusMessage
         if (msg != null) {
             snackbarHostState.showSnackbar(msg)
+            viewModel.clearStatusMessage()
+        }
+    }
+
+    var showPdfMenu by remember { mutableStateOf(false) }
+    val savePdfAsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { targetUri ->
+        if (targetUri != null) {
+            viewModel.saveAnnotatedPdfAs(targetUri)
         }
     }
 
@@ -902,15 +919,6 @@ fun PdfAnnotatorScreen(
                                     Icon(Icons.Default.Search, contentDescription = "Search document")
                                 }
 
-                                // Share (Flattens annotations into exported PDF if present)
-                                IconButton(onClick = {
-                                    viewModel.prepareSharePdf { exportUri ->
-                                        sharePdf(context, exportUri)
-                                    }
-                                }) {
-                                    Icon(Icons.Default.Share, contentDescription = "Share PDF")
-                                }
-
                                 // Annotate Toggle
                                 IconButton(
                                     onClick = { viewModel.toggleAnnotationMode() },
@@ -923,6 +931,53 @@ fun PdfAnnotatorScreen(
                                         contentDescription = "Annotate",
                                         tint = if (uiState.isAnnotationMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                                     )
+                                }
+
+                                // Print / Save / Share Overflow
+                                Box {
+                                    IconButton(onClick = { showPdfMenu = true }) {
+                                        Icon(Icons.Default.MoreVert, contentDescription = "PDF Options")
+                                    }
+                                    DropdownMenu(
+                                        expanded = showPdfMenu,
+                                        onDismissRequest = { showPdfMenu = false }
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Print PDF") },
+                                            leadingIcon = { Icon(Icons.Default.Print, contentDescription = null) },
+                                            onClick = {
+                                                showPdfMenu = false
+                                                val docTitle = fileUri.lastPathSegment ?: "PDF Document"
+                                                viewModel.prepareSharePdf { exportUri ->
+                                                    com.HrshD1eux.DocLite.core.utils.DocumentPrintHelper.printPdfUri(
+                                                        context = context,
+                                                        pdfUri = exportUri,
+                                                        jobName = docTitle
+                                                    )
+                                                }
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Save Copy (.pdf)") },
+                                            leadingIcon = { Icon(Icons.Default.SaveAs, contentDescription = null) },
+                                            onClick = {
+                                                showPdfMenu = false
+                                                val rawName = fileUri.lastPathSegment?.substringAfterLast('/') ?: "document.pdf"
+                                                val defaultName = if (rawName.endsWith(".pdf", ignoreCase = true)) rawName else "$rawName.pdf"
+                                                savePdfAsLauncher.launch(defaultName)
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Share PDF") },
+                                            leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) },
+                                            onClick = {
+                                                showPdfMenu = false
+                                                viewModel.prepareSharePdf { exportUri ->
+                                                    sharePdf(context, exportUri)
+                                                }
+                                            }
+                                        )
+                                    }
                                 }
                             },
                             colors = TopAppBarDefaults.topAppBarColors(

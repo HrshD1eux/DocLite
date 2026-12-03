@@ -27,7 +27,8 @@ sealed interface TextUiState {
         val charCount: Int = 0,
         val canUndo: Boolean = false,
         val canRedo: Boolean = false,
-        val statusMessage: String? = null
+        val statusMessage: String? = null,
+        val needsSaveAsPrompt: Boolean = false
     ) : TextUiState
     data class Error(val message: String) : TextUiState
 }
@@ -145,8 +146,29 @@ class TextViewModel(
         }
     }
 
-    fun saveText() {
+    fun consumeStatusMessage() {
         val currentState = _uiState.value as? TextUiState.Success ?: return
+        _uiState.value = currentState.copy(statusMessage = null)
+    }
+
+    fun consumeSaveAsPrompt() {
+        val currentState = _uiState.value as? TextUiState.Success ?: return
+        _uiState.value = currentState.copy(needsSaveAsPrompt = false)
+    }
+
+    fun saveText(onComplete: ((Boolean) -> Unit)? = null) {
+        val currentState = _uiState.value as? TextUiState.Success ?: run {
+            onComplete?.invoke(false)
+            return
+        }
+        if (currentState.fileUri.toString().contains("/opened_external_files/")) {
+            _uiState.value = currentState.copy(
+                needsSaveAsPrompt = true,
+                statusMessage = "Choose where to save a copy"
+            )
+            onComplete?.invoke(false)
+            return
+        }
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
@@ -158,14 +180,55 @@ class TextViewModel(
                     }
                 }
                 originalText = currentState.text
-                _uiState.value = currentState.copy(
+                val latest = _uiState.value as? TextUiState.Success ?: currentState
+                _uiState.value = latest.copy(
                     isModified = false,
                     statusMessage = "File saved successfully"
                 )
+                onComplete?.invoke(true)
             } catch (e: Exception) {
-                _uiState.value = currentState.copy(
+                val latest = _uiState.value as? TextUiState.Success ?: currentState
+                _uiState.value = latest.copy(
+                    needsSaveAsPrompt = true,
+                    statusMessage = "Choose destination to Save As: ${e.localizedMessage ?: "Permission denied"}"
+                )
+                onComplete?.invoke(false)
+            }
+        }
+    }
+
+    fun saveTextAs(targetUri: Uri, onComplete: ((Boolean) -> Unit)? = null) {
+        val currentState = _uiState.value as? TextUiState.Success ?: run {
+            onComplete?.invoke(false)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val out = UriResolver.openOutputStream(context, targetUri)
+                        ?: throw java.io.IOException("Cannot open destination stream")
+                    out.bufferedWriter(Charsets.UTF_8).use { writer ->
+                        writer.write(currentState.text)
+                    }
+                }
+                originalText = currentState.text
+                val finalName = UriResolver.getDisplayName(context, targetUri, currentState.fileName)
+                val latest = _uiState.value as? TextUiState.Success ?: currentState
+                _uiState.value = latest.copy(
+                    fileUri = targetUri,
+                    fileName = finalName,
+                    isModified = false,
+                    needsSaveAsPrompt = false,
+                    statusMessage = "Saved as $finalName"
+                )
+                onComplete?.invoke(true)
+            } catch (e: Exception) {
+                val latest = _uiState.value as? TextUiState.Success ?: currentState
+                _uiState.value = latest.copy(
+                    needsSaveAsPrompt = false,
                     statusMessage = "Error saving file: ${e.localizedMessage}"
                 )
+                onComplete?.invoke(false)
             }
         }
     }
