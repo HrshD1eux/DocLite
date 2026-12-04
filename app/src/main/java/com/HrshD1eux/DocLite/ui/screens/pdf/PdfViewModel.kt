@@ -54,20 +54,24 @@ class PdfViewModel(
     val uiState: StateFlow<PdfUiState> = _uiState.asStateFlow()
 
     private val maxMemoryKb = (Runtime.getRuntime().maxMemory() / 1024).toInt()
-    // With RGB_565 (3.3MB per page), 32MB+ holds 10+ pages comfortably
     private val cacheSizeKb = (maxMemoryKb / 6).coerceAtLeast(32 * 1024)
 
+    // Base fit-screen cache for smooth multi-page scrolling
     private val pageCache = object : LruCache<Int, Bitmap>(cacheSizeKb) {
         override fun sizeOf(key: Int, bitmap: Bitmap): Int {
             return bitmap.byteCount / 1024
         }
     }
 
+    // Dynamic hi-res vector zoom cache (keeps at most 2 zoomed pages to stay well within heap budget)
+    private val hiResCache = object : LruCache<String, Bitmap>(2) {}
+
     private var searchJob: Job? = null
 
     fun openPdf(uri: Uri, password: String? = null) {
         viewModelScope.launch {
             pageCache.evictAll()
+            hiResCache.evictAll()
             if (password == null) {
                 _uiState.value = PdfUiState.Loading
             }
@@ -112,17 +116,39 @@ class PdfViewModel(
         return documentRepository.pdfEngine.getPageAspectRatio(pageIndex)
     }
 
-    suspend fun getPage(pageIndex: Int): Bitmap? {
-        val cached = pageCache.get(pageIndex)
-        if (cached != null && !cached.isRecycled) {
-            return cached
+    fun getCachedPage(pageIndex: Int, targetWidthPx: Int = 1500): Bitmap? {
+        if (targetWidthPx > 1750) {
+            val hiRes = hiResCache.get("${pageIndex}_$targetWidthPx")
+            if (hiRes != null && !hiRes.isRecycled) return hiRes
+        }
+        val base = pageCache.get(pageIndex)
+        if (base != null && !base.isRecycled) return base
+        return null
+    }
+
+    suspend fun getPage(pageIndex: Int, targetWidthPx: Int = 1500): Bitmap? {
+        val isHiRes = targetWidthPx > 1750
+        if (isHiRes) {
+            val cachedHi = hiResCache.get("${pageIndex}_$targetWidthPx")
+            if (cachedHi != null && !cachedHi.isRecycled) {
+                return cachedHi
+            }
+        } else {
+            val cached = pageCache.get(pageIndex)
+            if (cached != null && !cached.isRecycled) {
+                return cached
+            }
         }
         val currentState = _uiState.value as? PdfUiState.Success ?: return null
         if (pageIndex in 0 until currentState.pageCount) {
             return try {
-                val bitmap = documentRepository.pdfEngine.renderPage(pageIndex)
+                val bitmap = documentRepository.pdfEngine.renderPage(pageIndex, targetWidthPx)
                 if (bitmap != null) {
-                    pageCache.put(pageIndex, bitmap)
+                    if (isHiRes) {
+                        hiResCache.put("${pageIndex}_$targetWidthPx", bitmap)
+                    } else {
+                        pageCache.put(pageIndex, bitmap)
+                    }
                 }
                 bitmap
             } catch (e: Exception) {
@@ -377,6 +403,7 @@ class PdfViewModel(
         super.onCleared()
         searchJob?.cancel()
         pageCache.evictAll()
+        hiResCache.evictAll()
         documentRepository.pdfEngine.close()
     }
 }

@@ -1553,4 +1553,39 @@ class OfficeEngineIntegrationTest {
         srcFile.delete()
         db.close()
     }
+
+    @Test
+    fun testPdfEngineRendersDynamicVectorResolutions() = runTest {
+        val sampleDoc = WordDocument(
+            title = "vector_test.docx",
+            fileUri = "file:///tmp/vector_test.docx",
+            bodyElements = listOf(
+                WordBodyElement.ParagraphElement(
+                    Paragraph(runs = listOf(TextRun("Crisp Vector PDF Heading", TextStyle(isBold = true, fontSizeSp = 22f))))
+                )
+            )
+        )
+        val pdfFile = File(context.cacheDir, "vector_zoom_test.pdf")
+        if (pdfFile.exists()) pdfFile.delete()
+
+        val exporter = com.HrshD1eux.DocLite.office.word.WordPdfExporter(context)
+        assertTrue(exporter.exportToPdfFile(sampleDoc, pdfFile))
+
+        val pdfUri = Uri.fromFile(pdfFile)
+        val pageCount = pdfEngine.openPdf(pdfUri)
+        assertEquals(1, pageCount)
+
+        val baseBitmap = pdfEngine.renderPage(0, targetWidthPx = 1080)
+        val zoomedBitmap = pdfEngine.renderPage(0, targetWidthPx = 2800)
+
+        assertTrue("Base PDF bitmap must be rendered", baseBitmap != null && baseBitmap.width > 0)
+        assertTrue("Zoomed PDF bitmap must be rendered", zoomedBitmap != null && zoomedBitmap.width > 0)
+        assertTrue(
+            "Zoomed vector bitmap (${zoomedBitmap!!.width}px) must be higher resolution than base (${baseBitmap!!.width}px)",
+            zoomedBitmap.width > baseBitmap.width
+        )
+
+        pdfEngine.close()
+        pdfFile.delete()
+    }
 }

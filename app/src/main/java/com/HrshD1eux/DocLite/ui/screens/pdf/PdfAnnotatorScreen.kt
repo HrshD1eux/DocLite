@@ -99,11 +99,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,6 +113,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -120,6 +123,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -421,11 +425,36 @@ fun PdfAnnotatorScreen(
             is PdfUiState.Success -> {
                 val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
                 val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                var viewportWidthPx by remember { mutableIntStateOf(1080) }
+                var settledRenderScale by remember { mutableFloatStateOf(1f) }
+                val isFreeDrawActive by rememberUpdatedState(
+                    uiState.isAnnotationMode && uiState.selectedAnnotationTool == AnnotationType.FREE_DRAW
+                )
 
-                // Main PDF Page Viewport Canvas with non-locking Pinch-to-Zoom & Horizontal Pan
+                LaunchedEffect(scale) {
+                    delay(140)
+                    settledRenderScale = scale
+                }
+
+                val targetRenderWidthPx = remember(viewportWidthPx, settledRenderScale) {
+                    val baseW = viewportWidthPx.coerceAtLeast(1080)
+                    when {
+                        settledRenderScale <= 1.25f -> (baseW * 1.4f).toInt().coerceIn(1350, 1650)
+                        settledRenderScale <= 2.1f -> (baseW * 2.2f).toInt().coerceIn(2000, 2600)
+                        settledRenderScale <= 3.1f -> (baseW * 2.9f).toInt().coerceIn(2600, 3200)
+                        else -> (baseW * 3.3f).toInt().coerceIn(3000, 3600)
+                    }
+                }
+
+                // Main PDF Page Viewport Canvas with full 2D Pinch-to-Zoom, Pan (Top/Bottom/Left/Right) & Vector Re-render
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .onSizeChanged { newSize ->
+                            if (newSize.width > 0) {
+                                viewportWidthPx = newSize.width
+                            }
+                        }
                         // Double-tap zoom and single-tap controls toggle
                         .pointerInput(uiState.isAnnotationMode, uiState.isSearchActive) {
                             detectTapGestures(
@@ -439,15 +468,18 @@ fun PdfAnnotatorScreen(
                                         scale = 1f
                                         panOffset = Offset.Zero
                                     } else {
-                                        scale = 2.2f
-                                        val centerX = size.width / 2f
-                                        val targetX = (centerX - tapOffset.x) * 1.2f
-                                        panOffset = Offset(targetX, 0f)
+                                        val newScale = 2.2f
+                                        val maxX = (newScale - 1f) * size.width / 2f
+                                        val maxY = (newScale - 1f) * size.height / 2f
+                                        val targetX = ((size.width / 2f - tapOffset.x) * (newScale - 1f)).coerceIn(-maxX, maxX)
+                                        val targetY = ((size.height / 2f - tapOffset.y) * (newScale - 1f)).coerceIn(-maxY, maxY)
+                                        scale = newScale
+                                        panOffset = Offset(targetX, targetY)
                                     }
                                 }
                             )
                         }
-                        // Multi-touch pinch zoom & horizontal pan without blocking vertical scroll
+                        // Multi-touch pinch zoom & full 2D pan (top, bottom, left, right)
                         .pointerInput(Unit) {
                             awaitEachGesture {
                                 awaitFirstDown(requireUnconsumed = false)
@@ -455,21 +487,22 @@ fun PdfAnnotatorScreen(
                                     val event = awaitPointerEvent()
                                     val touchCount = event.changes.size
 
-                                    // Two-finger gesture: pinch zoom and two-finger pan
+                                    // Two-finger gesture: pinch zoom and two-finger 2D pan
                                     if (touchCount > 1) {
                                         val zoomChange = event.calculateZoom()
                                         val panChange = event.calculatePan()
 
                                         if (zoomChange != 1f || panChange != Offset.Zero) {
-                                            // Allow zooming out down to 0.45f so user can view full page height & borders
-                                            val newScale = (scale * zoomChange).coerceIn(0.45f, 3.5f)
+                                            // Allow zooming out down to 0.45f and deep crisp vector zoom up to 4.5f
+                                            val newScale = (scale * zoomChange).coerceIn(0.45f, 4.5f)
                                             val maxX = ((newScale - 1f).coerceAtLeast(0f)) * size.width / 2f
+                                            val maxY = ((newScale - 1f).coerceAtLeast(0f)) * size.height / 2f
                                             panOffset = if (newScale <= 1.02f) {
                                                 Offset.Zero
                                             } else {
                                                 Offset(
                                                     (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
-                                                    0f
+                                                    (panOffset.y + panChange.y).coerceIn(-maxY, maxY)
                                                 )
                                             }
                                             scale = newScale
@@ -478,18 +511,30 @@ fun PdfAnnotatorScreen(
                                                 if (it.positionChanged()) it.consume()
                                             }
                                         }
-                                    } else if (scale > 1.05f && touchCount == 1) {
-                                        // Single finger when zoomed in: allow horizontal pan for wide pages
-                                        // only consume if dragging horizontally so vertical scrolling works!
+                                    } else if (scale > 1.05f && touchCount == 1 && !isFreeDrawActive) {
+                                        // Single finger 2D pan when zoomed in: pan X freely and pan Y to top/bottom edges
+                                        // before handing remaining vertical drag to LazyColumn page scrolling
                                         val panChange = event.calculatePan()
-                                        if (abs(panChange.x) > abs(panChange.y) * 1.3f && panChange.x != 0f) {
+                                        if (panChange != Offset.Zero) {
                                             val maxX = (scale - 1f) * size.width / 2f
-                                            panOffset = Offset(
-                                                (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
-                                                0f
-                                            )
-                                            event.changes.forEach {
-                                                if (it.positionChanged()) it.consume()
+                                            val maxY = (scale - 1f) * size.height / 2f
+                                            val canPanY = (panChange.y > 0f && panOffset.y < maxY - 0.5f) ||
+                                                (panChange.y < 0f && panOffset.y > -maxY + 0.5f)
+                                            val horizontalDominant = abs(panChange.x) > abs(panChange.y) * 1.25f
+
+                                            if (canPanY || horizontalDominant) {
+                                                panOffset = Offset(
+                                                    x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                                    y = if (canPanY) (panOffset.y + panChange.y).coerceIn(-maxY, maxY) else panOffset.y
+                                                )
+                                                event.changes.forEach {
+                                                    if (it.positionChanged()) it.consume()
+                                                }
+                                            } else if (panChange.x != 0f) {
+                                                panOffset = Offset(
+                                                    x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                                    y = panOffset.y
+                                                )
                                             }
                                         }
                                     }
@@ -505,7 +550,7 @@ fun PdfAnnotatorScreen(
                             scaleX = scale
                             scaleY = scale
                             translationX = panOffset.x
-                            translationY = 0f
+                            translationY = panOffset.y
                         }
                 ) {
                     LazyColumn(
@@ -522,8 +567,19 @@ fun PdfAnnotatorScreen(
                             val aspectRatioState = produceState(initialValue = 595f / 842f, pageIndex) {
                                 value = viewModel.getPageAspectRatio(pageIndex)
                             }
-                            val bitmapState = produceState<Bitmap?>(initialValue = null, pageIndex) {
-                                value = viewModel.getPage(pageIndex)
+                            val bitmapState = produceState<Bitmap?>(
+                                initialValue = viewModel.getCachedPage(pageIndex, targetRenderWidthPx),
+                                pageIndex,
+                                targetRenderWidthPx
+                            ) {
+                                val cached = viewModel.getCachedPage(pageIndex, targetRenderWidthPx)
+                                if (cached != null) {
+                                    value = cached
+                                }
+                                val rendered = viewModel.getPage(pageIndex, targetRenderWidthPx)
+                                if (rendered != null) {
+                                    value = rendered
+                                }
                             }
                             val bmp = bitmapState.value
                             val effectiveRatio = bmp?.let { it.width.toFloat() / it.height.toFloat() } ?: aspectRatioState.value
@@ -576,6 +632,7 @@ fun PdfAnnotatorScreen(
                                             bitmap = imageBitmap,
                                             contentDescription = "PDF Page ${pageIndex + 1}",
                                             contentScale = ContentScale.FillBounds,
+                                            filterQuality = FilterQuality.High,
                                             modifier = Modifier.fillMaxSize()
                                         )
 

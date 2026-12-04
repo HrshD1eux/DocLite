@@ -199,7 +199,7 @@ class PdfEngine(private val context: Context) {
         }
     }
 
-    suspend fun renderPage(pageIndex: Int, targetWidthPx: Int = 1080): Bitmap? = withContext(Dispatchers.IO) {
+    suspend fun renderPage(pageIndex: Int, targetWidthPx: Int = 1500): Bitmap? = withContext(Dispatchers.IO) {
         synchronized(renderLock) {
             val renderer = pdfRenderer
             if (renderer != null && pageIndex in 0 until renderer.pageCount) {
@@ -208,11 +208,27 @@ class PdfEngine(private val context: Context) {
                     page = renderer.openPage(pageIndex)
                     val widthToHeight = page.width.toFloat() / page.height.toFloat().coerceAtLeast(1f)
                     aspectRatioMap[pageIndex] = widthToHeight
-                    val targetHeightPx = (targetWidthPx / widthToHeight).toInt().coerceAtLeast(100)
+
+                    // Cap total pixel count (~16M pixels = ~64MB ARGB_8888 max) for crisp vector zoom without OOM
+                    val maxPixels = 16_000_000L
+                    var safeWidth = targetWidthPx.coerceIn(320, 3600)
+                    var safeHeight = (safeWidth / widthToHeight).toInt().coerceAtLeast(100)
+                    val pixelCount = safeWidth.toLong() * safeHeight.toLong()
+                    if (pixelCount > maxPixels) {
+                        val ratioDown = kotlin.math.sqrt(maxPixels.toDouble() / pixelCount.toDouble())
+                        safeWidth = (safeWidth * ratioDown).toInt().coerceAtLeast(320)
+                        safeHeight = (safeWidth / widthToHeight).toInt().coerceAtLeast(100)
+                    }
 
                     // Android's native PdfRenderer strictly requires ARGB_8888 at the C++ layer.
                     // Using RGB_565 causes IllegalArgumentException("Unsupported pixel format") inside native render.
-                    val bitmap = Bitmap.createBitmap(targetWidthPx, targetHeightPx, Bitmap.Config.ARGB_8888)
+                    val bitmap = try {
+                        Bitmap.createBitmap(safeWidth, safeHeight, Bitmap.Config.ARGB_8888)
+                    } catch (_: OutOfMemoryError) {
+                        val fallbackW = (safeWidth * 0.65f).toInt().coerceAtLeast(320)
+                        val fallbackH = (fallbackW / widthToHeight).toInt().coerceAtLeast(100)
+                        Bitmap.createBitmap(fallbackW, fallbackH, Bitmap.Config.ARGB_8888)
+                    }
                     bitmap.eraseColor(Color.WHITE)
 
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -238,8 +254,11 @@ class PdfEngine(private val context: Context) {
                         }
                         doc.use { pdDoc ->
                             if (pageIndex in 0 until pdDoc.numberOfPages) {
+                                val pdPage = pdDoc.getPage(pageIndex)
+                                val pagePtsW = (pdPage.cropBox ?: pdPage.mediaBox)?.width?.coerceAtLeast(100f) ?: 595f
+                                val pdfScale = (targetWidthPx / pagePtsW).coerceIn(1.2f, 4.0f)
                                 val pdfboxRenderer = com.tom_roush.pdfbox.rendering.PDFRenderer(pdDoc)
-                                val bmp = pdfboxRenderer.renderImage(pageIndex, 1.0f)
+                                val bmp = pdfboxRenderer.renderImage(pageIndex, pdfScale)
                                 return@synchronized bmp
                             }
                         }
