@@ -3,7 +3,7 @@ package com.HrshD1eux.DocLite.models
 import androidx.compose.ui.graphics.Color
 
 enum class AnnotationType {
-    HIGHLIGHT, UNDERLINE, FREE_DRAW, STICKY_NOTE, SIGNATURE, FORM_FIELD
+    HIGHLIGHT, UNDERLINE, FREE_DRAW, STICKY_NOTE
 }
 
 data class DrawingPoint(
@@ -55,14 +55,6 @@ data class PdfSearchResult(
     val pageIndex: Int,
     val snippet: String,
     val matchIndex: Int
-)
-
-data class PdfFormField(
-    val id: String,
-    val label: String,
-    val value: String = "",
-    val pageIndex: Int,
-    val isRequired: Boolean = false
 )
 
 data class PdfNormalizedRect(

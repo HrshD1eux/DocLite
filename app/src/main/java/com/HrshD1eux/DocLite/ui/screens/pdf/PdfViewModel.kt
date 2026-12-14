@@ -37,6 +37,8 @@ sealed interface PdfUiState {
         val annotations: List<PdfAnnotation> = emptyList(),
         val selectedAnnotationTool: AnnotationType? = null,
         val isAnnotationMode: Boolean = false,
+        val isEraserMode: Boolean = false,
+        val activeAnnotationColorHex: String = "#FFEB3B",
         val isTextSelectionMode: Boolean = false,
         val activeTextSelection: PdfTextSelection? = null,
         val activeTile: PdfRenderedTile? = null,
@@ -180,6 +182,7 @@ class PdfViewModel(
         val newMode = enabled ?: !currentState.isAnnotationMode
         _uiState.value = currentState.copy(
             isAnnotationMode = newMode,
+            isEraserMode = false,
             isTextSelectionMode = if (newMode) false else currentState.isTextSelectionMode,
             activeTextSelection = if (newMode) null else currentState.activeTextSelection,
             selectedAnnotationTool = if (!newMode) null else (currentState.selectedAnnotationTool ?: AnnotationType.HIGHLIGHT)
@@ -192,9 +195,25 @@ class PdfViewModel(
         _uiState.value = currentState.copy(
             isTextSelectionMode = newMode,
             isAnnotationMode = if (newMode) false else currentState.isAnnotationMode,
+            isEraserMode = if (newMode) false else currentState.isEraserMode,
             selectedAnnotationTool = if (newMode) null else currentState.selectedAnnotationTool,
             activeTextSelection = if (!newMode) null else currentState.activeTextSelection
         )
+    }
+
+    fun toggleEraserMode() {
+        val currentState = _uiState.value as? PdfUiState.Success ?: return
+        val next = !currentState.isEraserMode
+        _uiState.value = currentState.copy(
+            isEraserMode = next,
+            selectedAnnotationTool = if (next) null else currentState.selectedAnnotationTool,
+            activeTextSelection = null
+        )
+    }
+
+    fun setAnnotationColor(colorHex: String) {
+        val currentState = _uiState.value as? PdfUiState.Success ?: return
+        _uiState.value = currentState.copy(activeAnnotationColorHex = colorHex)
     }
 
     fun startTextSelection(pageIndex: Int, normX: Float, normY: Float) {
@@ -238,29 +257,89 @@ class PdfViewModel(
     }
 
     fun highlightSelectedText() {
+        commitTextSelectionAsAnnotation(AnnotationType.HIGHLIGHT)
+    }
+
+    fun underlineSelectedText() {
+        commitTextSelectionAsAnnotation(AnnotationType.UNDERLINE)
+    }
+
+    fun commitTextSelectionAsAnnotation(type: AnnotationType) {
         val currentState = _uiState.value as? PdfUiState.Success ?: return
         val sel = currentState.activeTextSelection ?: return
         if (sel.rects.isEmpty()) return
+        val colorHex = resolveColorForType(type, currentState.activeAnnotationColorHex)
         viewModelScope.launch {
-            for (r in sel.rects) {
+            val baseTs = System.currentTimeMillis()
+            sel.rects.forEachIndexed { idx, r ->
                 val annotation = PdfAnnotation(
                     fileUri = currentState.uri.toString(),
                     pageIndex = sel.pageIndex,
-                    type = AnnotationType.HIGHLIGHT,
-                    colorHex = "#FFEB3B",
+                    type = type,
+                    colorHex = colorHex,
                     boundsLeftRatio = r.leftRatio,
                     boundsTopRatio = r.topRatio,
                     boundsWidthRatio = (r.rightRatio - r.leftRatio).coerceAtLeast(0.01f),
-                    boundsHeightRatio = (r.bottomRatio - r.topRatio).coerceAtLeast(0.01f)
+                    boundsHeightRatio = (r.bottomRatio - r.topRatio).coerceAtLeast(0.01f),
+                    timestamp = baseTs + idx
                 )
                 documentRepository.savePdfAnnotation(annotation)
             }
             _uiState.update { state ->
                 (state as? PdfUiState.Success)?.copy(
                     activeTextSelection = null,
-                    statusMessage = "Highlighted selection"
+                    statusMessage = if (type == AnnotationType.UNDERLINE) "Underlined selection" else "Highlighted selection"
                 ) ?: state
             }
+        }
+    }
+
+    fun commitDraggedMarkupAnnotation(
+        pageIndex: Int,
+        type: AnnotationType,
+        startNormX: Float,
+        startNormY: Float,
+        endNormX: Float,
+        endNormY: Float
+    ) {
+        val currentState = _uiState.value as? PdfUiState.Success ?: return
+        val sel = currentState.activeTextSelection
+        if (sel != null && sel.pageIndex == pageIndex && sel.rects.isNotEmpty()) {
+            commitTextSelectionAsAnnotation(type)
+            return
+        }
+        clearTextSelection()
+        // Scanned / non-text PDF region fallback: use exact dragged normalized rectangle
+        val left = minOf(startNormX, endNormX).coerceIn(0f, 0.98f)
+        val top = minOf(startNormY, endNormY).coerceIn(0f, 0.98f)
+        val right = maxOf(startNormX, endNormX).coerceIn(left + 0.02f, 1f)
+        val bottom = maxOf(startNormY, endNormY).coerceIn(top + 0.015f, 1f)
+        val colorHex = resolveColorForType(type, currentState.activeAnnotationColorHex)
+        viewModelScope.launch {
+            val annotation = PdfAnnotation(
+                fileUri = currentState.uri.toString(),
+                pageIndex = pageIndex,
+                type = type,
+                colorHex = colorHex,
+                boundsLeftRatio = left,
+                boundsTopRatio = top,
+                boundsWidthRatio = right - left,
+                boundsHeightRatio = bottom - top
+            )
+            documentRepository.savePdfAnnotation(annotation)
+            _uiState.update { state ->
+                (state as? PdfUiState.Success)?.copy(
+                    statusMessage = if (type == AnnotationType.UNDERLINE) "Underline added" else "Highlight added"
+                ) ?: state
+            }
+        }
+    }
+
+    private fun resolveColorForType(type: AnnotationType, chosenHex: String): String {
+        return when {
+            type == AnnotationType.UNDERLINE && chosenHex.equals("#FFEB3B", ignoreCase = true) -> "#1A73E8"
+            type == AnnotationType.FREE_DRAW && chosenHex.equals("#FFEB3B", ignoreCase = true) -> "#F44336"
+            else -> chosenHex
         }
     }
 
@@ -300,9 +379,66 @@ class PdfViewModel(
 
     fun selectTool(tool: AnnotationType?) {
         val currentState = _uiState.value as? PdfUiState.Success ?: return
+        val nextTool = if (currentState.selectedAnnotationTool == tool) null else tool
+        val suggestedColor = when (nextTool) {
+            AnnotationType.UNDERLINE -> if (currentState.activeAnnotationColorHex == "#FFEB3B") "#1A73E8" else currentState.activeAnnotationColorHex
+            AnnotationType.FREE_DRAW -> if (currentState.activeAnnotationColorHex == "#FFEB3B") "#F44336" else currentState.activeAnnotationColorHex
+            AnnotationType.HIGHLIGHT -> if (currentState.activeAnnotationColorHex == "#F44336" || currentState.activeAnnotationColorHex == "#1A73E8") "#FFEB3B" else currentState.activeAnnotationColorHex
+            else -> currentState.activeAnnotationColorHex
+        }
         _uiState.value = currentState.copy(
-            selectedAnnotationTool = if (currentState.selectedAnnotationTool == tool) null else tool
+            isEraserMode = false,
+            selectedAnnotationTool = nextTool,
+            activeAnnotationColorHex = suggestedColor,
+            activeTextSelection = null
         )
+    }
+
+    fun undoLastAnnotation() {
+        val currentState = _uiState.value as? PdfUiState.Success ?: return
+        val latest = currentState.annotations.maxByOrNull { it.timestamp } ?: return
+        deleteAnnotation(latest.id)
+    }
+
+    fun eraseAnnotationNearPoint(pageIndex: Int, normX: Float, normY: Float) {
+        val currentState = _uiState.value as? PdfUiState.Success ?: return
+        val slop = 0.025f
+        val hit = currentState.annotations
+            .filter { it.pageIndex == pageIndex }
+            .sortedByDescending { it.timestamp }
+            .firstOrNull { ann ->
+                when (ann.type) {
+                    AnnotationType.HIGHLIGHT, AnnotationType.UNDERLINE -> {
+                        normX in (ann.boundsLeftRatio - slop)..(ann.boundsLeftRatio + ann.boundsWidthRatio + slop) &&
+                            normY in (ann.boundsTopRatio - slop)..(ann.boundsTopRatio + ann.boundsHeightRatio + slop)
+                    }
+                    AnnotationType.STICKY_NOTE -> {
+                        normX in (ann.boundsLeftRatio - slop)..(ann.boundsLeftRatio + ann.boundsWidthRatio + slop) &&
+                            normY in (ann.boundsTopRatio - slop)..(ann.boundsTopRatio + ann.boundsHeightRatio + slop)
+                    }
+                    AnnotationType.FREE_DRAW -> {
+                        ann.points.size >= 2 && ann.points.zipWithNext().any { (a, b) ->
+                            pointToSegmentDistance(normX, normY, a.xRatio, a.yRatio, b.xRatio, b.yRatio) <= 0.035f
+                        }
+                    }
+                }
+            }
+        if (hit != null) {
+            deleteAnnotation(hit.id)
+        }
+    }
+
+    private fun pointToSegmentDistance(px: Float, py: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
+        val dx = bx - ax
+        val dy = by - ay
+        val lenSq = dx * dx + dy * dy
+        if (lenSq <= 1e-8f) {
+            return kotlin.math.hypot(px - ax, py - ay)
+        }
+        val t = (((px - ax) * dx + (py - ay) * dy) / lenSq).coerceIn(0f, 1f)
+        val projX = ax + t * dx
+        val projY = ay + t * dy
+        return kotlin.math.hypot(px - projX, py - projY)
     }
 
     fun addHighlightAnnotation(
@@ -361,17 +497,18 @@ class PdfViewModel(
     fun addFreeDrawAnnotation(
         pageIndex: Int,
         points: List<DrawingPoint>,
-        colorHex: String = "#F44336",
+        colorHex: String? = null,
         strokeWidthDp: Float = 3f
     ) {
         if (points.size < 2) return
         val currentState = _uiState.value as? PdfUiState.Success ?: return
+        val effectiveColor = colorHex ?: resolveColorForType(AnnotationType.FREE_DRAW, currentState.activeAnnotationColorHex)
         viewModelScope.launch {
             val annotation = PdfAnnotation(
                 fileUri = currentState.uri.toString(),
                 pageIndex = pageIndex,
                 type = AnnotationType.FREE_DRAW,
-                colorHex = colorHex,
+                colorHex = effectiveColor,
                 strokeWidthDp = strokeWidthDp,
                 points = points
             )

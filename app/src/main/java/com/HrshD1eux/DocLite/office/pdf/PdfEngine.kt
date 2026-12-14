@@ -13,9 +13,11 @@ import com.HrshD1eux.DocLite.models.PdfRenderedTile
 import com.HrshD1eux.DocLite.models.PdfSearchResult
 import com.HrshD1eux.DocLite.models.PdfTextSelection
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
+import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import io.legere.pdfiumandroid.PdfDocument
 import io.legere.pdfiumandroid.PdfPasswordException
@@ -516,88 +518,145 @@ class PdfEngine(private val context: Context) {
     suspend fun exportAnnotatedPdf(originalUri: Uri, annotations: List<PdfAnnotation>): Uri = withContext(Dispatchers.IO) {
         if (annotations.isEmpty()) return@withContext originalUri
 
-        val inputStream = UriResolver.openInputStream(context, originalUri)
-            ?: return@withContext originalUri
+        PDFBoxResourceLoader.init(context.applicationContext)
 
-        val doc = if (!currentPassword.isNullOrEmpty()) {
-            PDDocument.load(inputStream, currentPassword)
-        } else {
-            PDDocument.load(inputStream)
-        }
-
-        doc.use { pdDoc ->
-            if (pdDoc.isEncrypted) {
-                pdDoc.isAllSecurityToBeRemoved = true
+        var scratchSrcFile: File? = null
+        val sourceFile = tempSeekableFile?.takeIf { originalUri == currentUri && it.exists() && it.length() > 0L }
+            ?: run {
+                val inputStream = UriResolver.openInputStream(context, originalUri)
+                    ?: return@withContext originalUri
+                val tmp = File.createTempFile("pdf_export_src_", ".pdf", context.cacheDir)
+                inputStream.use { src ->
+                    tmp.outputStream().use { dst -> src.copyTo(dst) }
+                }
+                scratchSrcFile = tmp
+                tmp
             }
 
-            val annotationsByPage = annotations.groupBy { it.pageIndex }
+        try {
+            val memSetting = MemoryUsageSetting.setupMixed(12L * 1024L * 1024L)
+            val doc = if (!currentPassword.isNullOrEmpty()) {
+                PDDocument.load(sourceFile, currentPassword, memSetting)
+            } else {
+                PDDocument.load(sourceFile, memSetting)
+            }
 
-            for ((pageIdx, pageAnnotations) in annotationsByPage) {
-                if (pageIdx in 0 until pdDoc.numberOfPages) {
-                    val page = pdDoc.getPage(pageIdx)
-                    val pageWidth = page.mediaBox.width
-                    val pageHeight = page.mediaBox.height
+            doc.use { pdDoc ->
+                if (pdDoc.isEncrypted) {
+                    pdDoc.isAllSecurityToBeRemoved = true
+                }
 
-                    val contentStream = PDPageContentStream(
-                        pdDoc,
-                        page,
-                        PDPageContentStream.AppendMode.APPEND,
-                        true,
-                        true
-                    )
+                val highlightGs = PDExtendedGraphicsState().apply {
+                    nonStrokingAlphaConstant = 0.38f
+                    alphaSourceFlag = true
+                }
 
-                    contentStream.use { cs ->
-                        for (ann in pageAnnotations) {
-                            when (ann.type) {
-                                AnnotationType.HIGHLIGHT -> {
-                                    val x = ann.boundsLeftRatio * pageWidth
-                                    val y = (1f - ann.boundsTopRatio - ann.boundsHeightRatio) * pageHeight
-                                    val w = ann.boundsWidthRatio * pageWidth
-                                    val h = ann.boundsHeightRatio * pageHeight
+                val annotationsByPage = annotations.groupBy { it.pageIndex }
+                for ((pageIdx, pageAnnotations) in annotationsByPage) {
+                    if (pageIdx in 0 until pdDoc.numberOfPages) {
+                        val page = pdDoc.getPage(pageIdx)
+                        val pageWidth = page.mediaBox.width
+                        val pageHeight = page.mediaBox.height
 
-                                    cs.setNonStrokingColor(1f, 235f / 255f, 59f / 255f)
-                                    cs.addRect(x, y, w, h)
-                                    cs.fill()
-                                }
-                                AnnotationType.FREE_DRAW -> {
-                                    if (ann.points.size >= 2) {
-                                        val parsedColor = try {
-                                            Color.parseColor(ann.colorHex)
-                                        } catch (e: Exception) {
-                                            Color.RED
-                                        }
+                        val contentStream = PDPageContentStream(
+                            pdDoc,
+                            page,
+                            PDPageContentStream.AppendMode.APPEND,
+                            true,
+                            true
+                        )
+
+                        contentStream.use { cs ->
+                            for (ann in pageAnnotations) {
+                                when (ann.type) {
+                                    AnnotationType.HIGHLIGHT -> {
+                                        val parsedColor = parseAnnotationColor(ann.colorHex, Color.parseColor("#FFEB3B"))
+                                        val x = ann.boundsLeftRatio * pageWidth
+                                        val y = (1f - ann.boundsTopRatio - ann.boundsHeightRatio) * pageHeight
+                                        val w = ann.boundsWidthRatio * pageWidth
+                                        val h = ann.boundsHeightRatio * pageHeight
+
+                                        cs.saveGraphicsState()
+                                        cs.setGraphicsStateParameters(highlightGs)
+                                        cs.setNonStrokingColor(
+                                            Color.red(parsedColor) / 255f,
+                                            Color.green(parsedColor) / 255f,
+                                            Color.blue(parsedColor) / 255f
+                                        )
+                                        cs.addRect(x, y, w, h)
+                                        cs.fill()
+                                        cs.restoreGraphicsState()
+                                    }
+                                    AnnotationType.UNDERLINE -> {
+                                        val parsedColor = parseAnnotationColor(ann.colorHex, Color.parseColor("#1A73E8"))
+                                        val x1 = ann.boundsLeftRatio * pageWidth
+                                        val x2 = (ann.boundsLeftRatio + ann.boundsWidthRatio) * pageWidth
+                                        val underlineY = (1f - ann.boundsTopRatio - ann.boundsHeightRatio) * pageHeight
+
                                         cs.setStrokingColor(
                                             Color.red(parsedColor) / 255f,
                                             Color.green(parsedColor) / 255f,
                                             Color.blue(parsedColor) / 255f
                                         )
-                                        cs.setLineWidth(ann.strokeWidthDp.coerceAtLeast(1f))
-                                        val first = ann.points.first()
-                                        cs.moveTo(first.xRatio * pageWidth, (1f - first.yRatio) * pageHeight)
-                                        for (pt in ann.points.drop(1)) {
-                                            cs.lineTo(pt.xRatio * pageWidth, (1f - pt.yRatio) * pageHeight)
-                                        }
+                                        cs.setLineCapStyle(1)
+                                        cs.setLineWidth(1.6f)
+                                        cs.moveTo(x1, underlineY)
+                                        cs.lineTo(x2, underlineY)
                                         cs.stroke()
                                     }
+                                    AnnotationType.FREE_DRAW -> {
+                                        if (ann.points.size >= 2) {
+                                            val parsedColor = parseAnnotationColor(ann.colorHex, Color.RED)
+                                            cs.setStrokingColor(
+                                                Color.red(parsedColor) / 255f,
+                                                Color.green(parsedColor) / 255f,
+                                                Color.blue(parsedColor) / 255f
+                                            )
+                                            cs.setLineCapStyle(1)
+                                            cs.setLineJoinStyle(1)
+                                            cs.setLineWidth(ann.strokeWidthDp.coerceAtLeast(1f))
+                                            val first = ann.points.first()
+                                            cs.moveTo(first.xRatio * pageWidth, (1f - first.yRatio) * pageHeight)
+                                            for (pt in ann.points.drop(1)) {
+                                                cs.lineTo(pt.xRatio * pageWidth, (1f - pt.yRatio) * pageHeight)
+                                            }
+                                            cs.stroke()
+                                        }
+                                    }
+                                    AnnotationType.STICKY_NOTE -> {
+                                        val x = ann.boundsLeftRatio * pageWidth
+                                        val y = (1f - ann.boundsTopRatio - 0.04f) * pageHeight
+                                        cs.saveGraphicsState()
+                                        cs.setGraphicsStateParameters(highlightGs)
+                                        cs.setNonStrokingColor(33f / 255f, 150f / 255f, 243f / 255f)
+                                        cs.addRect(x, y, 28f, 14f)
+                                        cs.fill()
+                                        cs.restoreGraphicsState()
+                                    }
                                 }
-                                AnnotationType.STICKY_NOTE -> {
-                                    val x = ann.boundsLeftRatio * pageWidth
-                                    val y = (1f - ann.boundsTopRatio - 0.05f) * pageHeight
-                                    cs.setNonStrokingColor(33f / 255f, 150f / 255f, 243f / 255f)
-                                    cs.addRect(x, y, 35f, 15f)
-                                    cs.fill()
-                                }
-                                else -> {}
                             }
                         }
                     }
                 }
-            }
 
-            val exportFile = File(context.cacheDir, "annotated_${System.currentTimeMillis()}.pdf")
-            pdDoc.save(exportFile)
-            Uri.fromFile(exportFile)
+                val exportDir = File(context.cacheDir, "pdf_exports").apply { mkdirs() }
+                // Clean up stale prior exports older than 10 minutes
+                val cutoff = System.currentTimeMillis() - 10 * 60_000L
+                exportDir.listFiles()?.forEach { old ->
+                    if (old.lastModified() < cutoff) old.delete()
+                }
+                val exportFile = File(exportDir, "annotated_${System.currentTimeMillis()}.pdf")
+                pdDoc.save(exportFile)
+                Uri.fromFile(exportFile)
+            }
+        } finally {
+            scratchSrcFile?.delete()
         }
+    }
+
+    private fun parseAnnotationColor(hex: String?, fallback: Int): Int {
+        if (hex.isNullOrBlank()) return fallback
+        return try { Color.parseColor(hex) } catch (_: Exception) { fallback }
     }
 
     fun close() {

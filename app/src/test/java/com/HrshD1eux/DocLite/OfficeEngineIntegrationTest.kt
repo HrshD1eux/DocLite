@@ -1797,4 +1797,73 @@ class OfficeEngineIntegrationTest {
         pdfEngine.close()
         pdfFile.delete()
     }
+
+    @Test
+    fun testPdfEngineExportSupportsTranslucentHighlightUnderlineAndMemorySafeLoad() = runTest {
+        val srcPdf = File(context.cacheDir, "export_src_test.pdf")
+        if (srcPdf.exists()) srcPdf.delete()
+
+        val pdDoc = PDDocument()
+        val page = PDPage()
+        pdDoc.addPage(page)
+        PDPageContentStream(pdDoc, page).use { cs ->
+            cs.beginText()
+            cs.setFont(PDType1Font.HELVETICA_BOLD, 14f)
+            cs.newLineAtOffset(50f, 700f)
+            cs.showText("DocLite Highlight And Underline Test Text")
+            cs.endText()
+        }
+        pdDoc.save(srcPdf)
+        pdDoc.close()
+
+        val srcUri = Uri.fromFile(srcPdf)
+        val annotations = listOf(
+            com.HrshD1eux.DocLite.models.PdfAnnotation(
+                fileUri = srcUri.toString(),
+                pageIndex = 0,
+                type = com.HrshD1eux.DocLite.models.AnnotationType.HIGHLIGHT,
+                colorHex = "#A5D6A7",
+                boundsLeftRatio = 0.08f,
+                boundsTopRatio = 0.10f,
+                boundsWidthRatio = 0.50f,
+                boundsHeightRatio = 0.03f
+            ),
+            com.HrshD1eux.DocLite.models.PdfAnnotation(
+                fileUri = srcUri.toString(),
+                pageIndex = 0,
+                type = com.HrshD1eux.DocLite.models.AnnotationType.UNDERLINE,
+                colorHex = "#1A73E8",
+                boundsLeftRatio = 0.08f,
+                boundsTopRatio = 0.14f,
+                boundsWidthRatio = 0.40f,
+                boundsHeightRatio = 0.02f
+            ),
+            com.HrshD1eux.DocLite.models.PdfAnnotation(
+                fileUri = srcUri.toString(),
+                pageIndex = 0,
+                type = com.HrshD1eux.DocLite.models.AnnotationType.FREE_DRAW,
+                colorHex = "#F44336",
+                points = listOf(
+                    com.HrshD1eux.DocLite.models.DrawingPoint(0.1f, 0.2f),
+                    com.HrshD1eux.DocLite.models.DrawingPoint(0.4f, 0.25f)
+                )
+            )
+        )
+
+        val exportedUri = pdfEngine.exportAnnotatedPdf(srcUri, annotations)
+        val exportedFile = File(exportedUri.path!!)
+        assertTrue("Exported PDF must exist and be non-empty", exportedFile.exists() && exportedFile.length() > 0L)
+
+        // Verify ExtGState alpha resource was attached for translucent highlights and original text stays readable
+        PDDocument.load(exportedFile).use { reloaded ->
+            assertEquals(1, reloaded.numberOfPages)
+            val extGStateNames = reloaded.getPage(0).resources.extGStateNames
+            assertTrue("Exported PDF must include ExtGState transparency for highlights", extGStateNames.iterator().hasNext())
+            val extractedText = com.tom_roush.pdfbox.text.PDFTextStripper().getText(reloaded)
+            assertTrue(extractedText.contains("DocLite Highlight And Underline Test Text"))
+        }
+
+        exportedFile.delete()
+        srcPdf.delete()
+    }
 }

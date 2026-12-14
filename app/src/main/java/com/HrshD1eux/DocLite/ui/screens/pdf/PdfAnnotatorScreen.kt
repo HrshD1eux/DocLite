@@ -11,9 +11,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -52,10 +54,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Note
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AutoFixNormal
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.FormatUnderlined
 import androidx.compose.material.icons.filled.Highlight
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -171,6 +176,8 @@ fun PdfAnnotatorScreen(
     var showJumpToPageDialog by remember { mutableStateOf(false) }
     var noteText by remember { mutableStateOf("") }
     var selectedNoteForInspection by remember { mutableStateOf<PdfAnnotation?>(null) }
+    var selectedMarkupForDelete by remember { mutableStateOf<PdfAnnotation?>(null) }
+    var stickyNoteTarget by remember { mutableStateOf<Pair<Int, Pair<Float, Float>>?>(null) }
 
     // Lazy list and current page detection
     val listState = rememberLazyListState()
@@ -290,11 +297,42 @@ fun PdfAnnotatorScreen(
         )
     }
 
+    // Delete Highlight / Underline Confirmation Dialog
+    if (selectedMarkupForDelete != null) {
+        val target = selectedMarkupForDelete!!
+        val label = if (target.type == AnnotationType.UNDERLINE) "Underline" else "Highlight"
+        AlertDialog(
+            onDismissRequest = { selectedMarkupForDelete = null },
+            title = { Text("Remove $label") },
+            text = { Text("Delete this $label from page ${target.pageIndex + 1}?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteAnnotation(target.id)
+                        selectedMarkupForDelete = null
+                    }
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { selectedMarkupForDelete = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     // Add Sticky Note Dialog
     if (showStickyNoteDialog) {
+        val targetPage = stickyNoteTarget?.first ?: visiblePageIndex
+        val targetCoords = stickyNoteTarget?.second ?: (0.65f to 0.12f)
         AlertDialog(
-            onDismissRequest = { showStickyNoteDialog = false },
-            title = { Text("Add Sticky Note to Page ${visiblePageIndex + 1}") },
+            onDismissRequest = {
+                showStickyNoteDialog = false
+                stickyNoteTarget = null
+            },
+            title = { Text("Add Sticky Note to Page ${targetPage + 1}") },
             text = {
                 OutlinedTextField(
                     value = noteText,
@@ -309,9 +347,15 @@ fun PdfAnnotatorScreen(
                 TextButton(
                     onClick = {
                         if (noteText.isNotBlank()) {
-                            viewModel.addStickyNoteAnnotation(visiblePageIndex, noteText)
+                            viewModel.addStickyNoteAnnotation(
+                                pageIndex = targetPage,
+                                text = noteText,
+                                boundsLeftRatio = targetCoords.first,
+                                boundsTopRatio = targetCoords.second
+                            )
                         }
                         showStickyNoteDialog = false
+                        stickyNoteTarget = null
                         noteText = ""
                     }
                 ) {
@@ -319,7 +363,12 @@ fun PdfAnnotatorScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showStickyNoteDialog = false }) {
+                TextButton(
+                    onClick = {
+                        showStickyNoteDialog = false
+                        stickyNoteTarget = null
+                    }
+                ) {
                     Text("Cancel")
                 }
             }
@@ -440,7 +489,12 @@ fun PdfAnnotatorScreen(
                 val pageWindowBounds = remember { mutableStateMapOf<Int, Rect>() }
                 var isDraggingTextSelection by remember { mutableStateOf(false) }
                 val isSingleFingerDragBlocked by rememberUpdatedState(
-                    (uiState.isAnnotationMode && uiState.selectedAnnotationTool == AnnotationType.FREE_DRAW) ||
+                    uiState.isEraserMode ||
+                        (uiState.isAnnotationMode && (
+                            uiState.selectedAnnotationTool == AnnotationType.FREE_DRAW ||
+                                uiState.selectedAnnotationTool == AnnotationType.HIGHLIGHT ||
+                                uiState.selectedAnnotationTool == AnnotationType.UNDERLINE
+                            )) ||
                         uiState.isTextSelectionMode ||
                         isDraggingTextSelection
                 )
@@ -740,7 +794,7 @@ fun PdfAnnotatorScreen(
                                         // Render Persisted Annotations for this page
                                         val pageAnnotations = uiState.annotations.filter { it.pageIndex == pageIndex }
 
-                                        // 1. Highlighting
+                                        // 1. Highlighting (clickable in annotation mode to remove)
                                         pageAnnotations.filter { it.type == AnnotationType.HIGHLIGHT }.forEach { ann ->
                                             val leftOffset = containerWidth * ann.boundsLeftRatio
                                             val topOffset = containerHeight * ann.boundsTopRatio
@@ -752,10 +806,42 @@ fun PdfAnnotatorScreen(
                                                     .offset(x = leftOffset, y = topOffset)
                                                     .size(width = highlightWidth, height = highlightHeight)
                                                     .background(
-                                                        ann.getComposeColor().copy(alpha = 0.4f),
+                                                        ann.getComposeColor().copy(alpha = 0.38f),
                                                         RoundedCornerShape(2.dp)
                                                     )
+                                                    .then(
+                                                        if (uiState.isAnnotationMode && !uiState.isEraserMode && uiState.selectedAnnotationTool == null) {
+                                                            Modifier.clickable { selectedMarkupForDelete = ann }
+                                                        } else Modifier
+                                                    )
                                             )
+                                        }
+
+                                        // 1b. Underlines (clickable in annotation mode to remove)
+                                        pageAnnotations.filter { it.type == AnnotationType.UNDERLINE }.forEach { ann ->
+                                            val leftOffset = containerWidth * ann.boundsLeftRatio
+                                            val topOffset = containerHeight * ann.boundsTopRatio
+                                            val underlineWidth = containerWidth * ann.boundsWidthRatio
+                                            val underlineHeight = (containerHeight * ann.boundsHeightRatio).coerceAtLeast(8.dp)
+
+                                            Box(
+                                                modifier = Modifier
+                                                    .offset(x = leftOffset, y = topOffset)
+                                                    .size(width = underlineWidth, height = underlineHeight)
+                                                    .then(
+                                                        if (uiState.isAnnotationMode && !uiState.isEraserMode && uiState.selectedAnnotationTool == null) {
+                                                            Modifier.clickable { selectedMarkupForDelete = ann }
+                                                        } else Modifier
+                                                    ),
+                                                contentAlignment = Alignment.BottomStart
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(2.dp)
+                                                        .background(ann.getComposeColor())
+                                                )
+                                            }
                                         }
 
                                         // 2. Free Draw Paths
@@ -781,8 +867,13 @@ fun PdfAnnotatorScreen(
                                                     )
                                                 }
 
-                                                // Draw live in-progress stroke
+                                                // Draw live in-progress stroke using active swatch color
                                                 if (activeLiveStroke.size >= 2) {
+                                                    val liveColor = try {
+                                                        Color(android.graphics.Color.parseColor(uiState.activeAnnotationColorHex))
+                                                    } catch (_: Exception) {
+                                                        Color(0xFFF44336)
+                                                    }
                                                     val livePath = Path()
                                                     val first = activeLiveStroke.first()
                                                     livePath.moveTo(first.xRatio * size.width, first.yRatio * size.height)
@@ -791,7 +882,7 @@ fun PdfAnnotatorScreen(
                                                     }
                                                     drawPath(
                                                         path = livePath,
-                                                        color = Color(0xFFF44336),
+                                                        color = if (uiState.activeAnnotationColorHex.equals("#FFEB3B", true)) Color(0xFFF44336) else liveColor,
                                                         style = Stroke(
                                                             width = 3.dp.toPx(),
                                                             cap = StrokeCap.Round,
@@ -837,12 +928,36 @@ fun PdfAnnotatorScreen(
                                             }
                                         }
 
-                                        // 4. Interactive Live Drawing Overlay when Free Draw mode is active
-                                        if (uiState.isAnnotationMode && uiState.selectedAnnotationTool == AnnotationType.FREE_DRAW) {
+                                        // 4. Interactive Annotation Tools Overlay
+                                        if (uiState.isAnnotationMode && uiState.isEraserMode) {
                                             Box(
                                                 modifier = Modifier
                                                     .fillMaxSize()
-                                                    .pointerInput(pageIndex) {
+                                                    .pointerInput(pageIndex, "eraser") {
+                                                        detectTapGestures { offset ->
+                                                            viewModel.eraseAnnotationNearPoint(
+                                                                pageIndex = pageIndex,
+                                                                normX = (offset.x / size.width).coerceIn(0f, 1f),
+                                                                normY = (offset.y / size.height).coerceIn(0f, 1f)
+                                                            )
+                                                        }
+                                                    }
+                                                    .pointerInput(pageIndex, "eraser_drag") {
+                                                        detectDragGestures { change, _ ->
+                                                            change.consume()
+                                                            viewModel.eraseAnnotationNearPoint(
+                                                                pageIndex = pageIndex,
+                                                                normX = (change.position.x / size.width).coerceIn(0f, 1f),
+                                                                normY = (change.position.y / size.height).coerceIn(0f, 1f)
+                                                            )
+                                                        }
+                                                    }
+                                            )
+                                        } else if (uiState.isAnnotationMode && uiState.selectedAnnotationTool == AnnotationType.FREE_DRAW) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .pointerInput(pageIndex, "free_draw") {
                                                         detectDragGestures(
                                                             onDragStart = { offset ->
                                                                 activeLiveStroke.clear()
@@ -876,6 +991,98 @@ fun PdfAnnotatorScreen(
                                                                 activeLiveStroke.clear()
                                                             }
                                                         )
+                                                    }
+                                            )
+                                        } else if (uiState.isAnnotationMode &&
+                                            (uiState.selectedAnnotationTool == AnnotationType.HIGHLIGHT ||
+                                                uiState.selectedAnnotationTool == AnnotationType.UNDERLINE)
+                                        ) {
+                                            val toolType = uiState.selectedAnnotationTool!!
+                                            var markupDragStart by remember { mutableStateOf<DrawingPoint?>(null) }
+                                            var markupDragEnd by remember { mutableStateOf<DrawingPoint?>(null) }
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .pointerInput(pageIndex, toolType) {
+                                                        detectDragGestures(
+                                                            onDragStart = { offset ->
+                                                                val nx = (offset.x / size.width).coerceIn(0f, 1f)
+                                                                val ny = (offset.y / size.height).coerceIn(0f, 1f)
+                                                                markupDragStart = DrawingPoint(nx, ny)
+                                                                markupDragEnd = DrawingPoint(nx, ny)
+                                                                viewModel.startTextSelection(pageIndex, nx, ny)
+                                                            },
+                                                            onDrag = { change, _ ->
+                                                                change.consume()
+                                                                val nx = (change.position.x / size.width).coerceIn(0f, 1f)
+                                                                val ny = (change.position.y / size.height).coerceIn(0f, 1f)
+                                                                markupDragEnd = DrawingPoint(nx, ny)
+                                                                viewModel.updateTextSelection(pageIndex, nx, ny)
+                                                            },
+                                                            onDragEnd = {
+                                                                val s = markupDragStart
+                                                                val e = markupDragEnd
+                                                                if (s != null && e != null) {
+                                                                    viewModel.commitDraggedMarkupAnnotation(
+                                                                        pageIndex = pageIndex,
+                                                                        type = toolType,
+                                                                        startNormX = s.xRatio,
+                                                                        startNormY = s.yRatio,
+                                                                        endNormX = e.xRatio,
+                                                                        endNormY = e.yRatio
+                                                                    )
+                                                                } else {
+                                                                    viewModel.clearTextSelection()
+                                                                }
+                                                                markupDragStart = null
+                                                                markupDragEnd = null
+                                                            },
+                                                            onDragCancel = {
+                                                                markupDragStart = null
+                                                                markupDragEnd = null
+                                                                viewModel.clearTextSelection()
+                                                            }
+                                                        )
+                                                    }
+                                            ) {
+                                                // Live area fallback preview when dragging across non-text / scanned region
+                                                val s = markupDragStart
+                                                val e = markupDragEnd
+                                                if (s != null && e != null && (uiState.activeTextSelection?.rects.isNullOrEmpty())) {
+                                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                                        val leftPx = minOf(s.xRatio, e.xRatio) * size.width
+                                                        val topPx = minOf(s.yRatio, e.yRatio) * size.height
+                                                        val wPx = (kotlin.math.abs(e.xRatio - s.xRatio) * size.width).coerceAtLeast(8f)
+                                                        val hPx = (kotlin.math.abs(e.yRatio - s.yRatio) * size.height).coerceAtLeast(8f)
+                                                        if (toolType == AnnotationType.HIGHLIGHT) {
+                                                            drawRect(
+                                                                color = Color(0xFFFFEB3B).copy(alpha = 0.35f),
+                                                                topLeft = Offset(leftPx, topPx),
+                                                                size = Size(wPx, hPx)
+                                                            )
+                                                        } else {
+                                                            val yLine = maxOf(s.yRatio, e.yRatio) * size.height
+                                                            drawLine(
+                                                                color = Color(0xFF1A73E8),
+                                                                start = Offset(leftPx, yLine),
+                                                                end = Offset(leftPx + wPx, yLine),
+                                                                strokeWidth = 2.dp.toPx()
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if (uiState.isAnnotationMode && uiState.selectedAnnotationTool == AnnotationType.STICKY_NOTE) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .pointerInput(pageIndex, "sticky_tap") {
+                                                        detectTapGestures { offset ->
+                                                            val nx = (offset.x / size.width).coerceIn(0.05f, 0.72f)
+                                                            val ny = (offset.y / size.height).coerceIn(0.04f, 0.90f)
+                                                            stickyNoteTarget = pageIndex to (nx to ny)
+                                                            showStickyNoteDialog = true
+                                                        }
                                                     }
                                             )
                                         } else if (!uiState.isAnnotationMode) {
@@ -1204,10 +1411,10 @@ fun PdfAnnotatorScreen(
                     }
                 }
 
-                // Floating Inline PDF Text Selection Action Bar
+                // Floating Inline PDF Text Selection Action Bar (only shown outside Annotation Mode)
                 val activeSelection = uiState.activeTextSelection
                 AnimatedVisibility(
-                    visible = activeSelection != null && activeSelection.selectedText.isNotBlank(),
+                    visible = !uiState.isAnnotationMode && activeSelection != null && activeSelection.selectedText.isNotBlank(),
                     enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
                     exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
                     modifier = Modifier
@@ -1220,9 +1427,9 @@ fun PdfAnnotatorScreen(
                         shadowElevation = 6.dp
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             TextButton(
                                 onClick = {
@@ -1244,6 +1451,11 @@ fun PdfAnnotatorScreen(
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text("Highlight")
                             }
+                            TextButton(onClick = { viewModel.underlineSelectedText() }) {
+                                Icon(Icons.Default.FormatUnderlined, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Underline")
+                            }
                             IconButton(
                                 onClick = { viewModel.clearTextSelection() },
                                 modifier = Modifier.size(32.dp)
@@ -1254,7 +1466,7 @@ fun PdfAnnotatorScreen(
                     }
                 }
 
-                // Bottom Chrome: Sleek Annotation Panel
+                // Bottom Chrome: Functional Annotation Panel (Highlight, Underline, Free Draw, Sticky Note, Eraser, Undo, Color Swatches)
                 AnimatedVisibility(
                     visible = uiState.isAnnotationMode && controlsVisible,
                     enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
@@ -1268,69 +1480,118 @@ fun PdfAnnotatorScreen(
                         shadowElevation = 8.dp,
                         color = MaterialTheme.colorScheme.surface
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceEvenly,
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            // Highlight
-                            IconButton(
-                                onClick = {
-                                    viewModel.selectTool(AnnotationType.HIGHLIGHT)
-                                    viewModel.addHighlightAnnotation(visiblePageIndex)
-                                },
-                                colors = IconButtonDefaults.iconButtonColors(
-                                    containerColor = if (uiState.selectedAnnotationTool == AnnotationType.HIGHLIGHT) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
-                                )
+                            // Row 1: Color Swatches & Undo
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    Icons.Default.Highlight,
-                                    contentDescription = "Highlight",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    listOf("#FFEB3B", "#A5D6A7", "#4FC3F7", "#F48FB1", "#F44336", "#1A73E8").forEach { hex ->
+                                        val selectedSwatch = uiState.activeAnnotationColorHex.equals(hex, ignoreCase = true)
+                                        val swatchColor = Color(android.graphics.Color.parseColor(hex))
+                                        Box(
+                                            modifier = Modifier
+                                                .size(if (selectedSwatch) 24.dp else 20.dp)
+                                                .clip(CircleShape)
+                                                .background(swatchColor)
+                                                .border(
+                                                    BorderStroke(
+                                                        width = if (selectedSwatch) 2.dp else 1.dp,
+                                                        color = if (selectedSwatch) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outlineVariant
+                                                    ),
+                                                    CircleShape
+                                                )
+                                                .clickable { viewModel.setAnnotationColor(hex) }
+                                        )
+                                    }
+                                }
+
+                                IconButton(
+                                    onClick = viewModel::undoLastAnnotation,
+                                    enabled = uiState.annotations.isNotEmpty(),
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.Undo,
+                                        contentDescription = "Undo Annotation",
+                                        tint = if (uiState.annotations.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                                    )
+                                }
                             }
 
-                            // Sticky Note
-                            IconButton(
-                                onClick = {
-                                    viewModel.selectTool(AnnotationType.STICKY_NOTE)
-                                    showStickyNoteDialog = true
-                                },
-                                colors = IconButtonDefaults.iconButtonColors(
-                                    containerColor = if (uiState.selectedAnnotationTool == AnnotationType.STICKY_NOTE) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
-                                )
+                            // Row 2: Active Markup Tools
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.Note,
-                                    contentDescription = "Sticky Note",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            }
+                                IconButton(
+                                    onClick = { viewModel.selectTool(AnnotationType.HIGHLIGHT) },
+                                    colors = IconButtonDefaults.iconButtonColors(
+                                        containerColor = if (!uiState.isEraserMode && uiState.selectedAnnotationTool == AnnotationType.HIGHLIGHT) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+                                    )
+                                ) {
+                                    Icon(Icons.Default.Highlight, contentDescription = "Highlight (Drag on text)", tint = MaterialTheme.colorScheme.primary)
+                                }
 
-                            // Free Draw (activates interactive canvas)
-                            IconButton(
-                                onClick = { viewModel.selectTool(AnnotationType.FREE_DRAW) },
-                                colors = IconButtonDefaults.iconButtonColors(
-                                    containerColor = if (uiState.selectedAnnotationTool == AnnotationType.FREE_DRAW) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
-                                )
-                            ) {
-                                Icon(
-                                    Icons.Default.Create,
-                                    contentDescription = "Free Draw",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            }
+                                IconButton(
+                                    onClick = { viewModel.selectTool(AnnotationType.UNDERLINE) },
+                                    colors = IconButtonDefaults.iconButtonColors(
+                                        containerColor = if (!uiState.isEraserMode && uiState.selectedAnnotationTool == AnnotationType.UNDERLINE) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+                                    )
+                                ) {
+                                    Icon(Icons.Default.FormatUnderlined, contentDescription = "Underline (Drag on text)", tint = MaterialTheme.colorScheme.primary)
+                                }
 
-                            // Close Annotation Mode
-                            IconButton(
-                                onClick = { viewModel.toggleAnnotationMode(false) }
-                            ) {
-                                Icon(
-                                    Icons.Default.Close,
-                                    contentDescription = "Done Annotating"
-                                )
+                                IconButton(
+                                    onClick = { viewModel.selectTool(AnnotationType.FREE_DRAW) },
+                                    colors = IconButtonDefaults.iconButtonColors(
+                                        containerColor = if (!uiState.isEraserMode && uiState.selectedAnnotationTool == AnnotationType.FREE_DRAW) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+                                    )
+                                ) {
+                                    Icon(Icons.Default.Create, contentDescription = "Free Draw", tint = MaterialTheme.colorScheme.primary)
+                                }
+
+                                IconButton(
+                                    onClick = {
+                                        viewModel.selectTool(AnnotationType.STICKY_NOTE)
+                                        stickyNoteTarget = visiblePageIndex to (0.65f to 0.12f)
+                                        showStickyNoteDialog = true
+                                    },
+                                    colors = IconButtonDefaults.iconButtonColors(
+                                        containerColor = if (!uiState.isEraserMode && uiState.selectedAnnotationTool == AnnotationType.STICKY_NOTE) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+                                    )
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.Note, contentDescription = "Sticky Note", tint = MaterialTheme.colorScheme.primary)
+                                }
+
+                                IconButton(
+                                    onClick = viewModel::toggleEraserMode,
+                                    colors = IconButtonDefaults.iconButtonColors(
+                                        containerColor = if (uiState.isEraserMode) MaterialTheme.colorScheme.errorContainer else Color.Transparent
+                                    )
+                                ) {
+                                    Icon(
+                                        Icons.Default.AutoFixNormal,
+                                        contentDescription = "Erase Annotation",
+                                        tint = if (uiState.isEraserMode) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                                    )
+                                }
+
+                                IconButton(onClick = { viewModel.toggleAnnotationMode(false) }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Done Annotating")
+                                }
                             }
                         }
                     }
