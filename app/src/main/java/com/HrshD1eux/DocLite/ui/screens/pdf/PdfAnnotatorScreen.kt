@@ -20,6 +20,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -101,6 +102,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -112,6 +114,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Path
@@ -123,6 +127,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -130,6 +136,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.HrshD1eux.DocLite.models.AnnotationType
@@ -141,6 +149,7 @@ import com.HrshD1eux.DocLite.ui.components.PasswordPromptDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -426,40 +435,70 @@ fun PdfAnnotatorScreen(
                 val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
                 val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                 var viewportWidthPx by remember { mutableIntStateOf(1080) }
-                var settledRenderScale by remember { mutableFloatStateOf(1f) }
-                val isFreeDrawActive by rememberUpdatedState(
-                    uiState.isAnnotationMode && uiState.selectedAnnotationTool == AnnotationType.FREE_DRAW
+                var viewportWindowBounds by remember { mutableStateOf<Rect?>(null) }
+                val pageWindowBounds = remember { mutableStateMapOf<Int, Rect>() }
+                val isSingleFingerDragBlocked by rememberUpdatedState(
+                    (uiState.isAnnotationMode && uiState.selectedAnnotationTool == AnnotationType.FREE_DRAW) ||
+                        uiState.isTextSelectionMode
                 )
 
-                LaunchedEffect(scale) {
-                    delay(140)
-                    settledRenderScale = scale
+                val targetRenderWidthPx = remember(viewportWidthPx) {
+                    (viewportWidthPx.coerceAtLeast(1080) * 1.45f).toInt().coerceIn(1350, 1850)
                 }
 
-                val targetRenderWidthPx = remember(viewportWidthPx, settledRenderScale) {
-                    val baseW = viewportWidthPx.coerceAtLeast(1080)
-                    when {
-                        settledRenderScale <= 1.25f -> (baseW * 1.4f).toInt().coerceIn(1350, 1650)
-                        settledRenderScale <= 2.1f -> (baseW * 2.2f).toInt().coerceIn(2000, 2600)
-                        settledRenderScale <= 3.1f -> (baseW * 2.9f).toInt().coerceIn(2600, 3200)
-                        else -> (baseW * 3.3f).toInt().coerceIn(3000, 3600)
+                // Tiled PDFium vector rendering whenever zoomed beyond 1.5x
+                LaunchedEffect(scale, panOffset, visiblePageIndex, viewportWidthPx, viewportWindowBounds) {
+                    if (scale <= 1.5f) {
+                        viewModel.clearActiveTile()
+                        return@LaunchedEffect
                     }
+                    val vpRect = viewportWindowBounds ?: return@LaunchedEffect
+                    val bestEntry = pageWindowBounds.entries
+                        .mapNotNull { (pIdx, pRect) ->
+                            val inter = pRect.intersect(vpRect)
+                            val area = if (!inter.isEmpty) inter.width * inter.height else 0f
+                            if (area > 0f && pRect.width > 1f && pRect.height > 1f) Triple(pIdx, pRect, inter to area) else null
+                        }
+                        .maxByOrNull { it.third.second } ?: return@LaunchedEffect
+
+                    val (targetPageIdx, pRect, interPair) = bestEntry
+                    val overlap = interPair.first
+                    val margin = 0.08f
+                    val leftR = (((overlap.left - pRect.left) / pRect.width) - margin).coerceIn(0f, 0.98f)
+                    val topR = (((overlap.top - pRect.top) / pRect.height) - margin).coerceIn(0f, 0.98f)
+                    val rightR = (((overlap.right - pRect.left) / pRect.width) + margin).coerceIn(leftR + 0.02f, 1f)
+                    val bottomR = (((overlap.bottom - pRect.top) / pRect.height) + margin).coerceIn(topR + 0.02f, 1f)
+                    val fullPageW = (viewportWidthPx * scale).roundToInt().coerceIn(2200, 12_000)
+
+                    viewModel.renderTileForRegion(
+                        pageIndex = targetPageIdx,
+                        leftRatio = leftR,
+                        topRatio = topR,
+                        rightRatio = rightR,
+                        bottomRatio = bottomR,
+                        fullPageTargetWidthPx = fullPageW
+                    )
                 }
 
-                // Main PDF Page Viewport Canvas with full 2D Pinch-to-Zoom, Pan (Top/Bottom/Left/Right) & Vector Re-render
+                // Main PDF Page Viewport Canvas with full 2D Pinch-to-Zoom, Pan (Top/Bottom/Left/Right) & Tiled Vector Zoom
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .onGloballyPositioned { coords ->
+                            viewportWindowBounds = coords.boundsInWindow()
+                        }
                         .onSizeChanged { newSize ->
                             if (newSize.width > 0) {
                                 viewportWidthPx = newSize.width
                             }
                         }
                         // Double-tap zoom and single-tap controls toggle
-                        .pointerInput(uiState.isAnnotationMode, uiState.isSearchActive) {
+                        .pointerInput(uiState.isAnnotationMode, uiState.isSearchActive, uiState.isTextSelectionMode) {
                             detectTapGestures(
                                 onTap = {
-                                    if (!uiState.isAnnotationMode && !uiState.isSearchActive) {
+                                    if (uiState.activeTextSelection != null) {
+                                        viewModel.clearTextSelection()
+                                    } else if (!uiState.isAnnotationMode && !uiState.isSearchActive && !uiState.isTextSelectionMode) {
                                         controlsVisible = !controlsVisible
                                     }
                                 },
@@ -468,7 +507,7 @@ fun PdfAnnotatorScreen(
                                         scale = 1f
                                         panOffset = Offset.Zero
                                     } else {
-                                        val newScale = 2.2f
+                                        val newScale = 2.4f
                                         val maxX = (newScale - 1f) * size.width / 2f
                                         val maxY = (newScale - 1f) * size.height / 2f
                                         val targetX = ((size.width / 2f - tapOffset.x) * (newScale - 1f)).coerceIn(-maxX, maxX)
@@ -493,8 +532,8 @@ fun PdfAnnotatorScreen(
                                         val panChange = event.calculatePan()
 
                                         if (zoomChange != 1f || panChange != Offset.Zero) {
-                                            // Allow zooming out down to 0.45f and deep crisp vector zoom up to 4.5f
-                                            val newScale = (scale * zoomChange).coerceIn(0.45f, 4.5f)
+                                            // Allow zooming out down to 0.45f and deep crisp PDFium tiled vector zoom up to 8.0f
+                                            val newScale = (scale * zoomChange).coerceIn(0.45f, 8.0f)
                                             val maxX = ((newScale - 1f).coerceAtLeast(0f)) * size.width / 2f
                                             val maxY = ((newScale - 1f).coerceAtLeast(0f)) * size.height / 2f
                                             panOffset = if (newScale <= 1.02f) {
@@ -511,7 +550,7 @@ fun PdfAnnotatorScreen(
                                                 if (it.positionChanged()) it.consume()
                                             }
                                         }
-                                    } else if (scale > 1.05f && touchCount == 1 && !isFreeDrawActive) {
+                                    } else if (scale > 1.05f && touchCount == 1 && !isSingleFingerDragBlocked) {
                                         // Single finger 2D pan when zoomed in: pan X freely and pan Y to top/bottom edges
                                         // before handing remaining vertical drag to LazyColumn page scrolling
                                         val panChange = event.calculatePan()
@@ -598,7 +637,10 @@ fun PdfAnnotatorScreen(
                                 BoxWithConstraints(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .aspectRatio(effectiveRatio),
+                                        .aspectRatio(effectiveRatio)
+                                        .onGloballyPositioned { coords ->
+                                            pageWindowBounds[pageIndex] = coords.boundsInWindow()
+                                        },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     val containerWidth = maxWidth
@@ -635,6 +677,54 @@ fun PdfAnnotatorScreen(
                                             filterQuality = FilterQuality.High,
                                             modifier = Modifier.fillMaxSize()
                                         )
+
+                                        // High-DPI Vector Tile Overlay when zoomed in
+                                        val activeTile = uiState.activeTile
+                                        if (scale > 1.5f && activeTile != null && activeTile.pageIndex == pageIndex && !activeTile.bitmap.isRecycled) {
+                                            val tileImg = remember(activeTile.bitmap) { activeTile.bitmap.asImageBitmap() }
+                                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                                val dstX = (activeTile.leftRatio * size.width).roundToInt()
+                                                val dstY = (activeTile.topRatio * size.height).roundToInt()
+                                                val dstW = ((activeTile.rightRatio - activeTile.leftRatio) * size.width).roundToInt().coerceAtLeast(1)
+                                                val dstH = ((activeTile.bottomRatio - activeTile.topRatio) * size.height).roundToInt().coerceAtLeast(1)
+                                                drawImage(
+                                                    image = tileImg,
+                                                    dstOffset = IntOffset(dstX, dstY),
+                                                    dstSize = IntSize(dstW, dstH),
+                                                    filterQuality = FilterQuality.High
+                                                )
+                                            }
+                                        }
+
+                                        // Inline PDFium Character Selection Highlights
+                                        val activeSel = uiState.activeTextSelection
+                                        if (activeSel != null && activeSel.pageIndex == pageIndex && activeSel.rects.isNotEmpty()) {
+                                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                                for (r in activeSel.rects) {
+                                                    val leftPx = r.leftRatio * size.width
+                                                    val topPx = r.topRatio * size.height
+                                                    val wPx = ((r.rightRatio - r.leftRatio) * size.width).coerceAtLeast(2f)
+                                                    val hPx = ((r.bottomRatio - r.topRatio) * size.height).coerceAtLeast(4f)
+                                                    drawRect(
+                                                        color = Color(0xFF1A73E8).copy(alpha = 0.28f),
+                                                        topLeft = Offset(leftPx, topPx),
+                                                        size = Size(wPx, hPx)
+                                                    )
+                                                }
+                                                val firstRect = activeSel.rects.first()
+                                                val lastRect = activeSel.rects.last()
+                                                drawCircle(
+                                                    color = Color(0xFF1A73E8),
+                                                    radius = 5.dp.toPx(),
+                                                    center = Offset(firstRect.leftRatio * size.width, firstRect.bottomRatio * size.height)
+                                                )
+                                                drawCircle(
+                                                    color = Color(0xFF1A73E8),
+                                                    radius = 5.dp.toPx(),
+                                                    center = Offset(lastRect.rightRatio * size.width, lastRect.bottomRatio * size.height)
+                                                )
+                                            }
+                                        }
 
                                         // Render Persisted Annotations for this page
                                         val pageAnnotations = uiState.annotations.filter { it.pageIndex == pageIndex }
@@ -777,6 +867,56 @@ fun PdfAnnotatorScreen(
                                                         )
                                                     }
                                             )
+                                        } else if (!uiState.isAnnotationMode) {
+                                            // 5. Real Inline PDF Text Selection Gesture Layer
+                                            val selectionMod = if (uiState.isTextSelectionMode) {
+                                                Modifier
+                                                    .fillMaxSize()
+                                                    .pointerInput(pageIndex, true) {
+                                                        detectDragGestures(
+                                                            onDragStart = { offset ->
+                                                                viewModel.startTextSelection(
+                                                                    pageIndex = pageIndex,
+                                                                    normX = (offset.x / size.width).coerceIn(0f, 1f),
+                                                                    normY = (offset.y / size.height).coerceIn(0f, 1f)
+                                                                )
+                                                            },
+                                                            onDrag = { change, _ ->
+                                                                change.consume()
+                                                                val pos = change.position
+                                                                viewModel.updateTextSelection(
+                                                                    pageIndex = pageIndex,
+                                                                    normX = (pos.x / size.width).coerceIn(0f, 1f),
+                                                                    normY = (pos.y / size.height).coerceIn(0f, 1f)
+                                                                )
+                                                            }
+                                                        )
+                                                    }
+                                            } else {
+                                                Modifier
+                                                    .fillMaxSize()
+                                                    .pointerInput(pageIndex, false) {
+                                                        detectDragGesturesAfterLongPress(
+                                                            onDragStart = { offset ->
+                                                                viewModel.startTextSelection(
+                                                                    pageIndex = pageIndex,
+                                                                    normX = (offset.x / size.width).coerceIn(0f, 1f),
+                                                                    normY = (offset.y / size.height).coerceIn(0f, 1f)
+                                                                )
+                                                            },
+                                                            onDrag = { change, _ ->
+                                                                change.consume()
+                                                                val pos = change.position
+                                                                viewModel.updateTextSelection(
+                                                                    pageIndex = pageIndex,
+                                                                    normX = (pos.x / size.width).coerceIn(0f, 1f),
+                                                                    normY = (pos.y / size.height).coerceIn(0f, 1f)
+                                                                )
+                                                            }
+                                                        )
+                                                    }
+                                            }
+                                            Box(modifier = selectionMod)
                                         }
                                     } else {
                                         CircularProgressIndicator(
@@ -963,12 +1103,18 @@ fun PdfAnnotatorScreen(
                                 }
                             },
                             actions = {
-                                // Select & Copy Original Vector Text
-                                IconButton(onClick = {
-                                    val currentVisiblePage = listState.firstVisibleItemIndex.coerceIn(0, (uiState.pageCount - 1).coerceAtLeast(0))
-                                    openTextInspection(currentVisiblePage)
-                                }) {
-                                    Icon(Icons.Default.TextFields, contentDescription = "Select & Copy Page Text")
+                                // Inline Text Selection Mode Toggle
+                                IconButton(
+                                    onClick = { viewModel.toggleTextSelectionMode() },
+                                    colors = IconButtonDefaults.iconButtonColors(
+                                        containerColor = if (uiState.isTextSelectionMode) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+                                    )
+                                ) {
+                                    Icon(
+                                        Icons.Default.TextFields,
+                                        contentDescription = "Select Text on PDF",
+                                        tint = if (uiState.isTextSelectionMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                    )
                                 }
 
                                 // Search
@@ -1041,6 +1187,56 @@ fun PdfAnnotatorScreen(
                                 containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f)
                             )
                         )
+                    }
+                }
+
+                // Floating Inline PDF Text Selection Action Bar
+                val activeSelection = uiState.activeTextSelection
+                AnimatedVisibility(
+                    visible = activeSelection != null && activeSelection.selectedText.isNotBlank(),
+                    enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+                    exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = navBarBottom + 20.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        shadowElevation = 6.dp
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    val txt = activeSelection?.selectedText ?: ""
+                                    if (txt.isNotBlank()) {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText("PDF Text", txt))
+                                        viewModel.clearTextSelection()
+                                        scope.launch { snackbarHostState.showSnackbar("Copied selected PDF text") }
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Copy")
+                            }
+                            TextButton(onClick = { viewModel.highlightSelectedText() }) {
+                                Icon(Icons.Default.Highlight, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Highlight")
+                            }
+                            IconButton(
+                                onClick = { viewModel.clearTextSelection() },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear selection", modifier = Modifier.size(16.dp))
+                            }
+                        }
                     }
                 }
 

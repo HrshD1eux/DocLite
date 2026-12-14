@@ -65,3 +65,28 @@ data class PdfFormField(
     val isRequired: Boolean = false
 )
 
+data class PdfNormalizedRect(
+    val leftRatio: Float,
+    val topRatio: Float,
+    val rightRatio: Float,
+    val bottomRatio: Float
+)
+
+data class PdfTextSelection(
+    val pageIndex: Int,
+    val anchorCharIndex: Int,
+    val endCharIndex: Int,
+    val selectedText: String,
+    val rects: List<PdfNormalizedRect>
+)
+
+data class PdfRenderedTile(
+    val pageIndex: Int,
+    val leftRatio: Float,
+    val topRatio: Float,
+    val rightRatio: Float,
+    val bottomRatio: Float,
+    val effectiveWidthPx: Int,
+    val bitmap: android.graphics.Bitmap
+)
+

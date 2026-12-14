@@ -28,7 +28,8 @@ data class Cell(
     val value: String = "",
     val formula: String = "",
     val evaluatedValue: String = "",
-    val format: CellFormat = CellFormat()
+    val format: CellFormat = CellFormat(),
+    val styleId: Int? = null
 ) {
     val displayValue: String
         get() = if (evaluatedValue.isNotEmpty()) evaluatedValue else value
@@ -38,7 +39,8 @@ data class Sheet(
     val name: String,
     val rowCount: Int = 50,
     val colCount: Int = 15,
-    val cells: Map<String, Cell> = emptyMap() // Key: "R0C0", "A1" etc.
+    val cells: Map<String, Cell> = emptyMap(), // Key: "R0C0", "A1" etc.
+    val sheetZipPath: String? = null
 ) {
     fun getCell(row: Int, col: Int): Cell {
         val key = getCellKey(row, col)

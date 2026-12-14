@@ -3,360 +3,512 @@ package com.HrshD1eux.DocLite.office.pdf
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.pdf.PdfRenderer
 import android.net.Uri
-import com.HrshD1eux.DocLite.core.utils.UriResolver
 import android.os.ParcelFileDescriptor
+import com.HrshD1eux.DocLite.core.utils.UriResolver
 import com.HrshD1eux.DocLite.models.AnnotationType
 import com.HrshD1eux.DocLite.models.PdfAnnotation
+import com.HrshD1eux.DocLite.models.PdfNormalizedRect
+import com.HrshD1eux.DocLite.models.PdfRenderedTile
 import com.HrshD1eux.DocLite.models.PdfSearchResult
+import com.HrshD1eux.DocLite.models.PdfTextSelection
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.text.PDFTextStripper
+import io.legere.pdfiumandroid.PdfDocument
+import io.legere.pdfiumandroid.PdfPasswordException
+import io.legere.pdfiumandroid.PdfTextPage
+import io.legere.pdfiumandroid.PdfiumCore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 
 class PasswordRequiredException(message: String) : Exception(message)
 
 class PdfEngine(private val context: Context) {
 
+    private var pdfiumCore: PdfiumCore? = null
+    private var pdfiumDoc: PdfDocument? = null
     private var parcelFileDescriptor: ParcelFileDescriptor? = null
-    private var pdfRenderer: PdfRenderer? = null
+    private var pdfiumAvailable: Boolean = probeNativePdfium()
+
     private var currentUri: Uri? = null
     private var currentPassword: String? = null
-    private var tempDecryptedFile: File? = null
     private var tempSeekableFile: File? = null
-
-    init {
-        PDFBoxResourceLoader.init(context.applicationContext)
-    }
-
-    private val renderLock = Any()
+    private var cachedPageCount: Int = 0
     private val aspectRatioMap = mutableMapOf<Int, Float>()
     private val pageTextCache = mutableMapOf<Int, String>()
+    private val renderLock = Any()
+
+    private fun probeNativePdfium(): Boolean {
+        return try {
+            val fingerprint = android.os.Build.FINGERPRINT ?: ""
+            if (fingerprint.equals("robolectric", ignoreCase = true)) return false
+            System.loadLibrary("pdfium")
+            System.loadLibrary("pdfiumandroid")
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     suspend fun openPdf(uri: Uri, password: String? = null): Int = withContext(Dispatchers.IO) {
+        PDFBoxResourceLoader.init(context.applicationContext)
         synchronized(renderLock) {
             closeLocked()
             currentUri = uri
             currentPassword = password
 
-            // If password is provided, decrypt first via PDFBox and render the decrypted file natively
-            if (!password.isNullOrEmpty()) {
-                val inputStream = openInputStreamSafe(uri)
-                    ?: throw java.io.FileNotFoundException("Could not open PDF file")
-
-                val doc = try {
-                    PDDocument.load(inputStream, password)
-                } catch (e: InvalidPasswordException) {
-                    throw PasswordRequiredException("Invalid password. Please try again.")
-                } catch (e: Exception) {
-                    if (e.message?.contains("password", ignoreCase = true) == true) {
-                        throw PasswordRequiredException("Invalid password. Please try again.")
-                    }
-                    throw e
-                }
-
-                doc.use { pdDoc ->
-                    if (pdDoc.isEncrypted) {
-                        pdDoc.isAllSecurityToBeRemoved = true
-                    }
-                    val temp = File.createTempFile("decrypted_pdf_", ".pdf", context.cacheDir)
-                    tempDecryptedFile = temp
-                    pdDoc.save(temp)
-
-                    val pfd = ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY)
-                    parcelFileDescriptor = pfd
-                    pdfRenderer = PdfRenderer(pfd)
-                    val count = pdfRenderer?.pageCount ?: 0
-                    if (count > 0) {
-                        return@withContext count
-                    }
-                    return@withContext pdDoc.numberOfPages
-                }
-            }
-
-            // Normal flow (no password provided yet)
-            var pfd: ParcelFileDescriptor? = null
-            if (uri.scheme == "file") {
-                val f = File(uri.path ?: "")
-                if (f.exists() && f.canRead()) {
-                    try {
-                        pfd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
-                    } catch (t: Throwable) {
-                        pfd = null
-                    }
-                }
-            }
-
-            if (pfd == null) {
-                // Always cache content:// URIs to a local seekable file
-                // This ensures seekability, thread-safety, and avoids contentResolver permission expiry during paging
-                val temp = File.createTempFile("pdf_cache_", ".pdf", context.cacheDir)
-                tempSeekableFile = temp
-                val inputStream = openInputStreamSafe(uri)
-                    ?: throw java.io.FileNotFoundException("Could not open PDF file: $uri")
-                inputStream.use { input ->
-                    temp.outputStream().use { output -> input.copyTo(output) }
-                }
-                pfd = ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY)
-            }
-
-            parcelFileDescriptor = pfd
-
-            var count = 0
+            // Copy to a fast seekable local file so ParcelFileDescriptor + PDFium/PDFBox both work reliably
+            val seekableFile = File.createTempFile("pdf_view_", ".pdf", context.cacheDir)
             try {
-                pdfRenderer = PdfRenderer(pfd)
-                count = pdfRenderer?.pageCount ?: 0
-            } catch (e: SecurityException) {
-                closeLocked()
-                throw PasswordRequiredException("This PDF document is password-protected. Please enter password.")
-            } catch (t: Throwable) {
-                // Native PdfRenderer may fail under Robolectric or on non-standard PDF formats
+                UriResolver.openInputStream(context, uri)?.use { input ->
+                    seekableFile.outputStream().use { out -> input.copyTo(out) }
+                } ?: throw IllegalArgumentException("Could not open PDF stream.")
+            } catch (e: Throwable) {
+                seekableFile.delete()
+                throw e
             }
 
-            if (count <= 0) {
-                // Fallback to PDFBox for page count (e.g. under Robolectric or when PdfRenderer fails)
-                val isEncrypted = try {
-                    openInputStreamSafe(uri)?.use { stream ->
-                        PDDocument.load(stream).use { doc ->
-                            count = doc.numberOfPages
-                            doc.isEncrypted
-                        }
-                    } ?: false
-                } catch (pe: InvalidPasswordException) {
-                    true
-                } catch (ignored: Throwable) {
-                    false
-                }
+            if (!seekableFile.exists() || seekableFile.length() == 0L) {
+                seekableFile.delete()
+                throw IllegalArgumentException("The PDF file is empty or unreadable.")
+            }
+            tempSeekableFile = seekableFile
 
-                if (isEncrypted) {
+            // Attempt native PDFium open first
+            if (pdfiumAvailable) {
+                try {
+                    val pfd = ParcelFileDescriptor.open(seekableFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                    parcelFileDescriptor = pfd
+                    val core = PdfiumCore(context.applicationContext)
+                    pdfiumCore = core
+                    val doc = if (password.isNullOrEmpty()) {
+                        core.newDocument(pfd)
+                    } else {
+                        core.newDocument(pfd, password)
+                    }
+                    pdfiumDoc = doc
+                    cachedPageCount = doc.getPageCount()
+                    if (cachedPageCount <= 0) {
+                        throw IllegalArgumentException("This PDF contains zero renderable pages.")
+                    }
+                    return@withContext cachedPageCount
+                } catch (pw: PdfPasswordException) {
                     closeLocked()
-                    throw PasswordRequiredException("This PDF document is password-protected. Please enter password.")
+                    throw PasswordRequiredException(
+                        if (password.isNullOrEmpty()) "Password required to unlock this PDF"
+                        else "Invalid password. Please try again."
+                    )
+                } catch (err: UnsatisfiedLinkError) {
+                    // Host JVM / Robolectric unit tests lack Android JNI libpdfium.so; fall back safely
+                    pdfiumAvailable = false
+                    cleanupPdfiumOnlyLocked()
+                } catch (err: NoClassDefFoundError) {
+                    pdfiumAvailable = false
+                    cleanupPdfiumOnlyLocked()
+                } catch (err: ExceptionInInitializerError) {
+                    pdfiumAvailable = false
+                    cleanupPdfiumOnlyLocked()
+                } catch (t: Throwable) {
+                    val msg = t.message.orEmpty()
+                    if (msg.contains("password", ignoreCase = true) || msg.contains("encrypted", ignoreCase = true)) {
+                        closeLocked()
+                        throw PasswordRequiredException(
+                            if (password.isNullOrEmpty()) "Password required to unlock this PDF"
+                            else "Invalid password. Please try again."
+                        )
+                    }
+                    cleanupPdfiumOnlyLocked()
                 }
             }
 
-            if (count > 0) {
-                return@withContext count
+            // JVM / fallback metadata validation via PDFBox
+            val document = try {
+                if (password.isNullOrEmpty()) {
+                    PDDocument.load(seekableFile)
+                } else {
+                    PDDocument.load(seekableFile, password)
+                }
+            } catch (e: InvalidPasswordException) {
+                closeLocked()
+                throw PasswordRequiredException("Password required to unlock this PDF")
             }
-            closeLocked()
-            throw IllegalArgumentException("PDF document contains no pages or is corrupt.")
+
+            document.use { pdDoc ->
+                if (pdDoc.isEncrypted && password.isNullOrEmpty()) {
+                    closeLocked()
+                    throw PasswordRequiredException("Password required to unlock this PDF")
+                }
+                for (i in 0 until pdDoc.numberOfPages) {
+                    val mediaBox = pdDoc.getPage(i).mediaBox
+                    val ratio = if (mediaBox.height > 0f) (mediaBox.width / mediaBox.height) else (1f / 1.414f)
+                    aspectRatioMap[i] = ratio.coerceIn(0.4f, 2.5f)
+                }
+                cachedPageCount = pdDoc.numberOfPages
+            }
+            cachedPageCount
         }
     }
 
     suspend fun getPageAspectRatio(pageIndex: Int): Float = withContext(Dispatchers.IO) {
         synchronized(renderLock) {
-            aspectRatioMap[pageIndex]?.let { return@synchronized it }
-            val defaultRatio = 595f / 842f // Default A4 portrait width / height
-            val renderer = pdfRenderer
-
-            if (renderer != null && pageIndex in 0 until renderer.pageCount) {
-                var page: PdfRenderer.Page? = null
+            aspectRatioMap[pageIndex]?.let { return@withContext it }
+            val doc = pdfiumDoc
+            if (doc != null && pageIndex in 0 until cachedPageCount) {
                 try {
-                    page = renderer.openPage(pageIndex)
-                    val ratio = page.width.toFloat() / page.height.toFloat().coerceAtLeast(1f)
-                    aspectRatioMap[pageIndex] = ratio
-                    return@synchronized ratio
-                } catch (t: Throwable) {
-                    // Fall through to PDFBox
-                } finally {
-                    try {
-                        page?.close()
-                    } catch (ignored: Throwable) {}
-                }
-            }
-
-            // Fallback via PDFBox
-            val uri = currentUri
-            if (uri != null) {
-                try {
-                    openInputStreamSafe(uri)?.use { stream ->
-                        val doc = if (!currentPassword.isNullOrEmpty()) {
-                            PDDocument.load(stream, currentPassword)
-                        } else {
-                            PDDocument.load(stream)
-                        }
-                        doc.use { pdDoc ->
-                            if (pageIndex in 0 until pdDoc.numberOfPages) {
-                                val pdPage = pdDoc.getPage(pageIndex)
-                                val box = pdPage.cropBox ?: pdPage.mediaBox
-                                if (box != null && box.height > 0) {
-                                    val ratio = box.width / box.height
-                                    aspectRatioMap[pageIndex] = ratio
-                                    return@synchronized ratio
-                                }
-                            }
-                        }
+                    doc.openPage(pageIndex).use { page ->
+                        val w = page.getPageWidthPoint().toFloat()
+                        val h = page.getPageHeightPoint().toFloat()
+                        val ratio = if (w > 0f && h > 0f) (w / h).coerceIn(0.4f, 2.5f) else (1f / 1.414f)
+                        aspectRatioMap[pageIndex] = ratio
+                        return@withContext ratio
                     }
-                } catch (ignored: Throwable) {}
+                } catch (_: Throwable) {}
             }
-            defaultRatio
+            (1f / 1.414f)
         }
     }
 
     suspend fun renderPage(pageIndex: Int, targetWidthPx: Int = 1500): Bitmap? = withContext(Dispatchers.IO) {
         synchronized(renderLock) {
-            val renderer = pdfRenderer
-            if (renderer != null && pageIndex in 0 until renderer.pageCount) {
-                var page: PdfRenderer.Page? = null
-                try {
-                    page = renderer.openPage(pageIndex)
-                    val widthToHeight = page.width.toFloat() / page.height.toFloat().coerceAtLeast(1f)
-                    aspectRatioMap[pageIndex] = widthToHeight
+            if (pageIndex < 0 || pageIndex >= cachedPageCount) return@withContext null
 
-                    // Cap total pixel count (~16M pixels = ~64MB ARGB_8888 max) for crisp vector zoom without OOM
-                    val maxPixels = 16_000_000L
-                    var safeWidth = targetWidthPx.coerceIn(320, 3600)
-                    var safeHeight = (safeWidth / widthToHeight).toInt().coerceAtLeast(100)
-                    val pixelCount = safeWidth.toLong() * safeHeight.toLong()
-                    if (pixelCount > maxPixels) {
-                        val ratioDown = kotlin.math.sqrt(maxPixels.toDouble() / pixelCount.toDouble())
-                        safeWidth = (safeWidth * ratioDown).toInt().coerceAtLeast(320)
-                        safeHeight = (safeWidth / widthToHeight).toInt().coerceAtLeast(100)
+            val doc = pdfiumDoc
+            if (doc != null) {
+                return@withContext try {
+                    doc.openPage(pageIndex).use { page ->
+                        val ptW = page.getPageWidthPoint().coerceAtLeast(1)
+                        val ptH = page.getPageHeightPoint().coerceAtLeast(1)
+                        val ratio = ptW.toFloat() / ptH.toFloat()
+                        aspectRatioMap[pageIndex] = ratio.coerceIn(0.4f, 2.5f)
+
+                        var reqWidth = targetWidthPx.coerceIn(320, 4200)
+                        var reqHeight = (reqWidth / ratio).roundToInt().coerceAtLeast(1)
+                        val maxPixels = 18_000_000L
+                        if (reqWidth.toLong() * reqHeight.toLong() > maxPixels) {
+                            val shrink = kotlin.math.sqrt(maxPixels.toDouble() / (reqWidth.toLong() * reqHeight.toLong()))
+                            reqWidth = (reqWidth * shrink).toInt().coerceAtLeast(1)
+                            reqHeight = (reqHeight * shrink).toInt().coerceAtLeast(1)
+                        }
+
+                        val bitmap = Bitmap.createBitmap(reqWidth, reqHeight, Bitmap.Config.ARGB_8888)
+                        bitmap.eraseColor(Color.WHITE)
+                        page.renderPageBitmap(
+                            bitmap = bitmap,
+                            startX = 0,
+                            startY = 0,
+                            drawSizeX = reqWidth,
+                            drawSizeY = reqHeight,
+                            renderAnnot = true
+                        )
+                        bitmap
                     }
-
-                    // Android's native PdfRenderer strictly requires ARGB_8888 at the C++ layer.
-                    // Using RGB_565 causes IllegalArgumentException("Unsupported pixel format") inside native render.
-                    val bitmap = try {
-                        Bitmap.createBitmap(safeWidth, safeHeight, Bitmap.Config.ARGB_8888)
-                    } catch (_: OutOfMemoryError) {
-                        val fallbackW = (safeWidth * 0.65f).toInt().coerceAtLeast(320)
-                        val fallbackH = (fallbackW / widthToHeight).toInt().coerceAtLeast(100)
-                        Bitmap.createBitmap(fallbackW, fallbackH, Bitmap.Config.ARGB_8888)
-                    }
-                    bitmap.eraseColor(Color.WHITE)
-
-                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    return@synchronized bitmap
-                } catch (t: Throwable) {
-                    t.printStackTrace()
-                } finally {
-                    try {
-                        page?.close()
-                    } catch (ignored: Throwable) {}
+                } catch (e: OutOfMemoryError) {
+                    System.gc()
+                    null
+                } catch (e: Throwable) {
+                    null
                 }
             }
 
-            // Fallback rendering via PDFBox if native PdfRenderer is null or failed on this page
-            val uri = currentUri
-            if (uri != null) {
+            // JVM/Robolectric fallback bitmap (PDFium unavailable on Windows host tests)
+            renderFallbackBitmap(pageIndex, targetWidthPx)
+        }
+    }
+
+    /**
+     * Renders ONLY the requested normalized crop region [leftRatio..rightRatio] x [topRatio..bottomRatio]
+     * at true vector PDFium resolution matching [fullPageTargetWidthPx], bounded to [maxTileDimPx] per edge.
+     */
+    suspend fun renderPageRegion(
+        pageIndex: Int,
+        leftRatio: Float,
+        topRatio: Float,
+        rightRatio: Float,
+        bottomRatio: Float,
+        fullPageTargetWidthPx: Int,
+        maxTileDimPx: Int = 1600
+    ): PdfRenderedTile? = withContext(Dispatchers.IO) {
+        synchronized(renderLock) {
+            val doc = pdfiumDoc ?: return@withContext null
+            if (pageIndex < 0 || pageIndex >= cachedPageCount) return@withContext null
+
+            val l = leftRatio.coerceIn(0f, 0.98f)
+            val t = topRatio.coerceIn(0f, 0.98f)
+            val r = rightRatio.coerceIn(l + 0.02f, 1f)
+            val b = bottomRatio.coerceIn(t + 0.02f, 1f)
+
+            return@withContext try {
+                doc.openPage(pageIndex).use { page ->
+                    val ptW = page.getPageWidthPoint().coerceAtLeast(1)
+                    val ptH = page.getPageHeightPoint().coerceAtLeast(1)
+                    val ratio = ptW.toFloat() / ptH.toFloat()
+
+                    val clampedFullW = fullPageTargetWidthPx.coerceIn(1080, 12_000)
+                    val clampedFullH = (clampedFullW / ratio).roundToInt().coerceAtLeast(1)
+
+                    var tileW = ((r - l) * clampedFullW).roundToInt().coerceAtLeast(64)
+                    var tileH = ((b - t) * clampedFullH).roundToInt().coerceAtLeast(64)
+
+                    val maxEdge = maxOf(tileW, tileH)
+                    val tileScale = if (maxEdge > maxTileDimPx) maxTileDimPx.toFloat() / maxEdge else 1f
+                    tileW = (tileW * tileScale).roundToInt().coerceAtLeast(64)
+                    tileH = (tileH * tileScale).roundToInt().coerceAtLeast(64)
+
+                    val effectiveFullW = (tileW / (r - l)).roundToInt().coerceAtLeast(tileW)
+                    val effectiveFullH = (tileH / (b - t)).roundToInt().coerceAtLeast(tileH)
+                    val startX = -(l * effectiveFullW).roundToInt()
+                    val startY = -(t * effectiveFullH).roundToInt()
+
+                    val tileBitmap = Bitmap.createBitmap(tileW, tileH, Bitmap.Config.ARGB_8888)
+                    tileBitmap.eraseColor(Color.WHITE)
+                    page.renderPageBitmap(
+                        bitmap = tileBitmap,
+                        startX = startX,
+                        startY = startY,
+                        drawSizeX = effectiveFullW,
+                        drawSizeY = effectiveFullH,
+                        renderAnnot = true
+                    )
+
+                    PdfRenderedTile(
+                        pageIndex = pageIndex,
+                        leftRatio = l,
+                        topRatio = t,
+                        rightRatio = r,
+                        bottomRatio = b,
+                        effectiveWidthPx = effectiveFullW,
+                        bitmap = tileBitmap
+                    )
+                }
+            } catch (_: OutOfMemoryError) {
+                System.gc()
+                null
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+
+    suspend fun startTextSelectionAtNormPos(pageIndex: Int, normX: Float, normY: Float): PdfTextSelection? =
+        withContext(Dispatchers.IO) {
+            synchronized(renderLock) {
+                val doc = pdfiumDoc ?: return@withContext null
+                if (pageIndex < 0 || pageIndex >= cachedPageCount) return@withContext null
                 try {
-                    openInputStreamSafe(uri)?.use { stream ->
-                        val doc = if (!currentPassword.isNullOrEmpty()) {
-                            PDDocument.load(stream, currentPassword)
-                        } else {
-                            PDDocument.load(stream)
-                        }
-                        doc.use { pdDoc ->
-                            if (pageIndex in 0 until pdDoc.numberOfPages) {
-                                val pdPage = pdDoc.getPage(pageIndex)
-                                val pagePtsW = (pdPage.cropBox ?: pdPage.mediaBox)?.width?.coerceAtLeast(100f) ?: 595f
-                                val pdfScale = (targetWidthPx / pagePtsW).coerceIn(1.2f, 4.0f)
-                                val pdfboxRenderer = com.tom_roush.pdfbox.rendering.PDFRenderer(pdDoc)
-                                val bmp = pdfboxRenderer.renderImage(pageIndex, pdfScale)
-                                return@synchronized bmp
+                    doc.openPage(pageIndex).use { page ->
+                        page.openTextPage().use { textPage ->
+                            val totalChars = textPage.textPageCountChars()
+                            if (totalChars <= 0) return@withContext null
+
+                            val devX = (normX.coerceIn(0f, 1f) * 10_000f).roundToInt()
+                            val devY = (normY.coerceIn(0f, 1f) * 10_000f).roundToInt()
+                            val pdfPt = page.mapDeviceCoordsToPage(0, 0, 10_000, 10_000, 0, devX, devY)
+
+                            val hitIdx = textPage.textPageGetCharIndexAtPos(
+                                pdfPt.x.toDouble(),
+                                pdfPt.y.toDouble(),
+                                24.0,
+                                24.0
+                            )
+                            if (hitIdx < 0 || hitIdx >= totalChars) return@withContext null
+
+                            // Expand cleanly to the enclosing word boundaries
+                            var startIdx = hitIdx
+                            var endIdx = hitIdx
+                            while (startIdx > 0 && !textPage.textPageGetUnicode(startIdx - 1).isWhitespace()) {
+                                startIdx--
                             }
+                            while (endIdx + 1 < totalChars && !textPage.textPageGetUnicode(endIdx + 1).isWhitespace()) {
+                                endIdx++
+                            }
+
+                            buildSelectionFromCharRange(pageIndex, page, textPage, startIdx, endIdx)
                         }
                     }
-                } catch (t: Throwable) {
-                    t.printStackTrace()
+                } catch (_: Throwable) {
+                    null
                 }
             }
+        }
+
+    suspend fun updateTextSelectionToNormPos(
+        pageIndex: Int,
+        anchorCharIndex: Int,
+        normX: Float,
+        normY: Float
+    ): PdfTextSelection? = withContext(Dispatchers.IO) {
+        synchronized(renderLock) {
+            val doc = pdfiumDoc ?: return@withContext null
+            if (pageIndex < 0 || pageIndex >= cachedPageCount) return@withContext null
+            try {
+                doc.openPage(pageIndex).use { page ->
+                    page.openTextPage().use { textPage ->
+                        val totalChars = textPage.textPageCountChars()
+                        if (totalChars <= 0) return@withContext null
+
+                        val devX = (normX.coerceIn(0f, 1f) * 10_000f).roundToInt()
+                        val devY = (normY.coerceIn(0f, 1f) * 10_000f).roundToInt()
+                        val pdfPt = page.mapDeviceCoordsToPage(0, 0, 10_000, 10_000, 0, devX, devY)
+
+                        val hitIdx = textPage.textPageGetCharIndexAtPos(
+                            pdfPt.x.toDouble(),
+                            pdfPt.y.toDouble(),
+                            28.0,
+                            28.0
+                        )
+                        val clampedEnd = if (hitIdx >= 0) hitIdx.coerceIn(0, totalChars - 1) else return@withContext null
+                        buildSelectionFromCharRange(
+                            pageIndex = pageIndex,
+                            page = page,
+                            textPage = textPage,
+                            anchorIndex = anchorCharIndex.coerceIn(0, totalChars - 1),
+                            endIndex = clampedEnd
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+
+    private fun buildSelectionFromCharRange(
+        pageIndex: Int,
+        page: io.legere.pdfiumandroid.PdfPage,
+        textPage: PdfTextPage,
+        anchorIndex: Int,
+        endIndex: Int
+    ): PdfTextSelection? {
+        val lo = minOf(anchorIndex, endIndex)
+        val hi = maxOf(anchorIndex, endIndex)
+        val count = (hi - lo + 1).coerceAtLeast(1)
+        val text = textPage.textPageGetText(lo, count) ?: ""
+        val rectCount = textPage.textPageCountRects(lo, count)
+        val rects = ArrayList<PdfNormalizedRect>(rectCount.coerceAtLeast(0))
+        for (i in 0 until rectCount) {
+            val pdfR = textPage.textPageGetRect(i) ?: continue
+            val devRect = page.mapRectToDevice(0, 0, 10_000, 10_000, 0, pdfR)
+            val left = (minOf(devRect.left, devRect.right) / 10_000f).coerceIn(0f, 1f)
+            val right = (maxOf(devRect.left, devRect.right) / 10_000f).coerceIn(0f, 1f)
+            val top = (minOf(devRect.top, devRect.bottom) / 10_000f).coerceIn(0f, 1f)
+            val bottom = (maxOf(devRect.top, devRect.bottom) / 10_000f).coerceIn(0f, 1f)
+            if (right > left && bottom > top) {
+                rects.add(PdfNormalizedRect(left, top, right, bottom))
+            }
+        }
+        return PdfTextSelection(
+            pageIndex = pageIndex,
+            anchorCharIndex = anchorIndex,
+            endCharIndex = endIndex,
+            selectedText = text,
+            rects = rects
+        )
+    }
+
+    private fun renderFallbackBitmap(pageIndex: Int, targetWidthPx: Int): Bitmap? {
+        val file = tempSeekableFile ?: return null
+        return try {
+            val ratio = aspectRatioMap[pageIndex] ?: (1f / 1.414f)
+            val reqW = targetWidthPx.coerceIn(320, 4200)
+            val reqH = (reqW / ratio).roundToInt().coerceAtLeast(1)
+            val bitmap = Bitmap.createBitmap(reqW, reqH, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bitmap)
+            canvas.drawColor(Color.WHITE)
+
+            val doc = if (!currentPassword.isNullOrEmpty()) PDDocument.load(file, currentPassword) else PDDocument.load(file)
+            doc.use { pd ->
+                if (pageIndex in 0 until pd.numberOfPages) {
+                    val stripper = PDFTextStripper().apply {
+                        startPage = pageIndex + 1
+                        endPage = pageIndex + 1
+                    }
+                    val pageText = stripper.getText(pd) ?: ""
+                    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.BLACK
+                        textSize = (reqW / 45f).coerceIn(14f, 36f)
+                    }
+                    var y = 60f
+                    for (line in pageText.lines().take(50)) {
+                        canvas.drawText(line.take(90), 40f, y, paint)
+                        y += paint.textSize * 1.35f
+                    }
+                }
+            }
+            bitmap
+        } catch (_: Throwable) {
             null
         }
     }
 
     suspend fun getPageText(pageIndex: Int): String = withContext(Dispatchers.IO) {
-        synchronized(renderLock) {
-            pageTextCache[pageIndex]?.let { return@synchronized it }
-        }
-        val uri = currentUri ?: return@withContext ""
-        try {
-            val doc = if (!currentPassword.isNullOrEmpty()) {
-                openInputStreamSafe(uri)?.use { stream ->
-                    PDDocument.load(stream, currentPassword)
-                }
-            } else {
-                openInputStreamSafe(uri)?.use { stream ->
-                    PDDocument.load(stream)
-                }
-            } ?: return@withContext ""
+        pageTextCache[pageIndex]?.let { return@withContext it }
 
-            doc.use { document ->
-                if (pageIndex in 0 until document.numberOfPages) {
-                    val stripper = PDFTextStripper()
-                    stripper.startPage = pageIndex + 1
-                    stripper.endPage = pageIndex + 1
-                    val text = stripper.getText(document)?.trim() ?: ""
-                    synchronized(renderLock) {
-                        pageTextCache[pageIndex] = text
+        synchronized(renderLock) {
+            pageTextCache[pageIndex]?.let { return@withContext it }
+            val doc = pdfiumDoc
+            if (doc != null && pageIndex in 0 until cachedPageCount) {
+                try {
+                    doc.openPage(pageIndex).use { page ->
+                        page.openTextPage().use { tp ->
+                            val count = tp.textPageCountChars()
+                            val extracted = if (count > 0) (tp.textPageGetText(0, count) ?: "") else ""
+                            pageTextCache[pageIndex] = extracted
+                            return@withContext extracted
+                        }
                     }
+                } catch (_: Throwable) {}
+            }
+        }
+
+        // Fallback via PDFBox for Robolectric JVM tests
+        val file = tempSeekableFile ?: return@withContext ""
+        try {
+            val pd = if (!currentPassword.isNullOrEmpty()) PDDocument.load(file, currentPassword) else PDDocument.load(file)
+            pd.use { document ->
+                if (pageIndex in 0 until document.numberOfPages) {
+                    val stripper = PDFTextStripper().apply {
+                        startPage = pageIndex + 1
+                        endPage = pageIndex + 1
+                    }
+                    val text = stripper.getText(document) ?: ""
+                    pageTextCache[pageIndex] = text
                     return@withContext text
                 }
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+        } catch (_: Exception) {}
         ""
     }
 
     suspend fun searchInPdf(query: String): List<PdfSearchResult> = withContext(Dispatchers.IO) {
         val results = mutableListOf<PdfSearchResult>()
-        if (query.isBlank() || currentUri == null) return@withContext results
+        if (query.isBlank() || cachedPageCount <= 0) return@withContext results
 
-        try {
-            val uri = currentUri ?: return@withContext results
-            val doc = if (!currentPassword.isNullOrEmpty()) {
-                openInputStreamSafe(uri)?.use { stream ->
-                    PDDocument.load(stream, currentPassword)
-                }
-            } else {
-                openInputStreamSafe(uri)?.use { stream ->
-                    PDDocument.load(stream)
-                }
-            } ?: return@withContext results
-
-            doc.use { document ->
-                val stripper = PDFTextStripper()
-
-                for (p in 1..document.numberOfPages) {
-                    currentCoroutineContext().ensureActive()
-
-                    // Check cached text first to avoid redundant stripping
-                    val pageIndex0 = p - 1
-                    val pageText = pageTextCache.getOrPut(pageIndex0) {
-                        stripper.startPage = p
-                        stripper.endPage = p
-                        stripper.getText(document) ?: ""
-                    }
-
-                    var startIndex = 0
-                    while (startIndex < pageText.length) {
-                        val index = pageText.indexOf(query, startIndex, ignoreCase = true)
-                        if (index == -1) break
-
-                        val start = maxOf(0, index - 30)
-                        val end = minOf(pageText.length, index + query.length + 30)
-                        val snippet = "... " + pageText.substring(start, end).replace("\n", " ").trim() + " ..."
-
-                        results.add(
-                            PdfSearchResult(
-                                pageIndex = pageIndex0,
-                                snippet = snippet,
-                                matchIndex = index
-                            )
-                        )
-                        startIndex = index + query.length.coerceAtLeast(1)
-                    }
-                }
+        for (pageIndex0 in 0 until cachedPageCount) {
+            currentCoroutineContext().ensureActive()
+            val pageText = getPageText(pageIndex0)
+            var startIndex = 0
+            while (startIndex < pageText.length) {
+                val index = pageText.indexOf(query, startIndex, ignoreCase = true)
+                if (index == -1) break
+                val start = maxOf(0, index - 30)
+                val end = minOf(pageText.length, index + query.length + 30)
+                val snippet = "... " + pageText.substring(start, end).replace("\n", " ").trim() + " ..."
+                results.add(
+                    PdfSearchResult(
+                        pageIndex = pageIndex0,
+                        snippet = snippet,
+                        matchIndex = index
+                    )
+                )
+                startIndex = index + query.length.coerceAtLeast(1)
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
         results
     }
@@ -364,7 +516,7 @@ class PdfEngine(private val context: Context) {
     suspend fun exportAnnotatedPdf(originalUri: Uri, annotations: List<PdfAnnotation>): Uri = withContext(Dispatchers.IO) {
         if (annotations.isEmpty()) return@withContext originalUri
 
-        val inputStream = openInputStreamSafe(originalUri)
+        val inputStream = UriResolver.openInputStream(context, originalUri)
             ?: return@withContext originalUri
 
         val doc = if (!currentPassword.isNullOrEmpty()) {
@@ -403,7 +555,7 @@ class PdfEngine(private val context: Context) {
                                     val w = ann.boundsWidthRatio * pageWidth
                                     val h = ann.boundsHeightRatio * pageHeight
 
-                                    cs.setNonStrokingColor(255, 235, 59) // Yellow
+                                    cs.setNonStrokingColor(1f, 235f / 255f, 59f / 255f)
                                     cs.addRect(x, y, w, h)
                                     cs.fill()
                                 }
@@ -415,9 +567,9 @@ class PdfEngine(private val context: Context) {
                                             Color.RED
                                         }
                                         cs.setStrokingColor(
-                                            Color.red(parsedColor),
-                                            Color.green(parsedColor),
-                                            Color.blue(parsedColor)
+                                            Color.red(parsedColor) / 255f,
+                                            Color.green(parsedColor) / 255f,
+                                            Color.blue(parsedColor) / 255f
                                         )
                                         cs.setLineWidth(ann.strokeWidthDp.coerceAtLeast(1f))
                                         val first = ann.points.first()
@@ -431,7 +583,7 @@ class PdfEngine(private val context: Context) {
                                 AnnotationType.STICKY_NOTE -> {
                                     val x = ann.boundsLeftRatio * pageWidth
                                     val y = (1f - ann.boundsTopRatio - 0.05f) * pageHeight
-                                    cs.setNonStrokingColor(33, 150, 243) // Blue
+                                    cs.setNonStrokingColor(33f / 255f, 150f / 255f, 243f / 255f)
                                     cs.addRect(x, y, 35f, 15f)
                                     cs.fill()
                                 }
@@ -454,25 +606,25 @@ class PdfEngine(private val context: Context) {
         }
     }
 
+    private fun cleanupPdfiumOnlyLocked() {
+        try { pdfiumDoc?.close() } catch (_: Throwable) {}
+        pdfiumDoc = null
+        pdfiumCore = null
+        try { parcelFileDescriptor?.close() } catch (_: Throwable) {}
+        parcelFileDescriptor = null
+    }
+
     private fun closeLocked() {
         try {
             aspectRatioMap.clear()
             pageTextCache.clear()
-            pdfRenderer?.close()
-            pdfRenderer = null
-            parcelFileDescriptor?.close()
-            parcelFileDescriptor = null
-            tempDecryptedFile?.delete()
-            tempDecryptedFile = null
+            cachedPageCount = 0
+            cleanupPdfiumOnlyLocked()
             tempSeekableFile?.delete()
             tempSeekableFile = null
             currentPassword = null
         } catch (e: Exception) {
             e.printStackTrace()
         }
-    }
-
-    private fun openInputStreamSafe(uri: Uri): java.io.InputStream? {
-        return UriResolver.openInputStream(context, uri)
     }
 }

@@ -550,10 +550,10 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.height(12.dp))
 
                         val licenses = listOf(
-                            Triple("Apache POI (Core, OOXML & Scratchpad)", "v4.1.2 • Apache License 2.0", "Copyright (c) 2001-2020 The Apache Software Foundation\nhttps://poi.apache.org"),
-                            Triple("PDFBox-Android", "v2.0.27.0 • Apache License 2.0", "Copyright (c) 2014-2023 Tom Roush\nCopyright (c) 2002-2023 The Apache Software Foundation\nhttps://github.com/TomRoush/PdfBox-Android"),
+                            Triple("PdfiumAndroid (Google PDFium)", "v1.0.32 • Apache License 2.0", "Copyright (c) 2023-2025 John Gray / Bartosz Schiller / PDFium Authors\nhttps://github.com/johngray1965/PdfiumAndroidKt"),
+                            Triple("Apache POI (Core & Scratchpad — Legacy .doc/.xls)", "v4.1.2 • Apache License 2.0", "Copyright (c) 2001-2020 The Apache Software Foundation\nhttps://poi.apache.org"),
+                            Triple("PDFBox-Android (PDF Export & Statement Parser)", "v2.0.27.0 • Apache License 2.0", "Copyright (c) 2014-2023 Tom Roush\nCopyright (c) 2002-2023 The Apache Software Foundation\nhttps://github.com/TomRoush/PdfBox-Android"),
                             Triple("OpenCSV", "v5.9 • Apache License 2.0", "Copyright (c) 2005-2024 Bytecode Pty Ltd, Glen Smith, Mike Czapik\nhttps://opencsv.sourceforge.net"),
-                            Triple("FasterXML Aalto XML & StAX API", "v1.3.3 • Apache License 2.0", "Copyright (c) FasterXML, LLC\nhttps://github.com/FasterXML/aalto-xml"),
                             Triple("Coil Image Loading", "v2.7.0 • Apache License 2.0", "Copyright (c) 2024 Coil Contributors\nhttps://github.com/coil-kt/coil"),
                             Triple("Android Jetpack & Compose (BOM 2024.11.00)", "Apache License 2.0", "Copyright (c) The Android Open Source Project\nhttps://android.googlesource.com"),
                             Triple("AndroidX Room & DataStore", "v2.7.0 / v1.1.1 • Apache License 2.0", "Copyright (c) The Android Open Source Project\nhttps://developer.android.com/jetpack/androidx"),

@@ -10,7 +10,9 @@ import com.HrshD1eux.DocLite.models.DocumentFile
 import com.HrshD1eux.DocLite.models.DocumentFormat
 import com.HrshD1eux.DocLite.models.DrawingPoint
 import com.HrshD1eux.DocLite.models.PdfAnnotation
+import com.HrshD1eux.DocLite.models.PdfRenderedTile
 import com.HrshD1eux.DocLite.models.PdfSearchResult
+import com.HrshD1eux.DocLite.models.PdfTextSelection
 import com.HrshD1eux.DocLite.office.pdf.PasswordRequiredException
 import com.HrshD1eux.DocLite.repository.DocumentRepository
 import com.HrshD1eux.DocLite.repository.FileRepository
@@ -35,6 +37,9 @@ sealed interface PdfUiState {
         val annotations: List<PdfAnnotation> = emptyList(),
         val selectedAnnotationTool: AnnotationType? = null,
         val isAnnotationMode: Boolean = false,
+        val isTextSelectionMode: Boolean = false,
+        val activeTextSelection: PdfTextSelection? = null,
+        val activeTile: PdfRenderedTile? = null,
         val isSearchActive: Boolean = false,
         val searchQuery: String = "",
         val searchResults: List<PdfSearchResult> = emptyList(),
@@ -56,22 +61,22 @@ class PdfViewModel(
     private val maxMemoryKb = (Runtime.getRuntime().maxMemory() / 1024).toInt()
     private val cacheSizeKb = (maxMemoryKb / 6).coerceAtLeast(32 * 1024)
 
-    // Base fit-screen cache for smooth multi-page scrolling
+    // Base fit-screen cache for smooth multi-page scrolling (deep zoom uses cropped PDFium activeTile)
     private val pageCache = object : LruCache<Int, Bitmap>(cacheSizeKb) {
         override fun sizeOf(key: Int, bitmap: Bitmap): Int {
             return bitmap.byteCount / 1024
         }
     }
 
-    // Dynamic hi-res vector zoom cache (keeps at most 2 zoomed pages to stay well within heap budget)
-    private val hiResCache = object : LruCache<String, Bitmap>(2) {}
-
     private var searchJob: Job? = null
+    private var tileJob: Job? = null
+    private var selectionJob: Job? = null
 
     fun openPdf(uri: Uri, password: String? = null) {
+        tileJob?.cancel()
+        selectionJob?.cancel()
         viewModelScope.launch {
             pageCache.evictAll()
-            hiResCache.evictAll()
             if (password == null) {
                 _uiState.value = PdfUiState.Loading
             }
@@ -117,38 +122,22 @@ class PdfViewModel(
     }
 
     fun getCachedPage(pageIndex: Int, targetWidthPx: Int = 1500): Bitmap? {
-        if (targetWidthPx > 1750) {
-            val hiRes = hiResCache.get("${pageIndex}_$targetWidthPx")
-            if (hiRes != null && !hiRes.isRecycled) return hiRes
-        }
         val base = pageCache.get(pageIndex)
         if (base != null && !base.isRecycled) return base
         return null
     }
 
     suspend fun getPage(pageIndex: Int, targetWidthPx: Int = 1500): Bitmap? {
-        val isHiRes = targetWidthPx > 1750
-        if (isHiRes) {
-            val cachedHi = hiResCache.get("${pageIndex}_$targetWidthPx")
-            if (cachedHi != null && !cachedHi.isRecycled) {
-                return cachedHi
-            }
-        } else {
-            val cached = pageCache.get(pageIndex)
-            if (cached != null && !cached.isRecycled) {
-                return cached
-            }
+        val cached = pageCache.get(pageIndex)
+        if (cached != null && !cached.isRecycled) {
+            return cached
         }
         val currentState = _uiState.value as? PdfUiState.Success ?: return null
         if (pageIndex in 0 until currentState.pageCount) {
             return try {
                 val bitmap = documentRepository.pdfEngine.renderPage(pageIndex, targetWidthPx)
                 if (bitmap != null) {
-                    if (isHiRes) {
-                        hiResCache.put("${pageIndex}_$targetWidthPx", bitmap)
-                    } else {
-                        pageCache.put(pageIndex, bitmap)
-                    }
+                    pageCache.put(pageIndex, bitmap)
                 }
                 bitmap
             } catch (e: Exception) {
@@ -191,8 +180,122 @@ class PdfViewModel(
         val newMode = enabled ?: !currentState.isAnnotationMode
         _uiState.value = currentState.copy(
             isAnnotationMode = newMode,
+            isTextSelectionMode = if (newMode) false else currentState.isTextSelectionMode,
+            activeTextSelection = if (newMode) null else currentState.activeTextSelection,
             selectedAnnotationTool = if (!newMode) null else (currentState.selectedAnnotationTool ?: AnnotationType.HIGHLIGHT)
         )
+    }
+
+    fun toggleTextSelectionMode(enabled: Boolean? = null) {
+        val currentState = _uiState.value as? PdfUiState.Success ?: return
+        val newMode = enabled ?: !currentState.isTextSelectionMode
+        _uiState.value = currentState.copy(
+            isTextSelectionMode = newMode,
+            isAnnotationMode = if (newMode) false else currentState.isAnnotationMode,
+            selectedAnnotationTool = if (newMode) null else currentState.selectedAnnotationTool,
+            activeTextSelection = if (!newMode) null else currentState.activeTextSelection
+        )
+    }
+
+    fun startTextSelection(pageIndex: Int, normX: Float, normY: Float) {
+        selectionJob?.cancel()
+        selectionJob = viewModelScope.launch {
+            val sel = documentRepository.pdfEngine.startTextSelectionAtNormPos(pageIndex, normX, normY)
+            _uiState.update { state ->
+                if (state is PdfUiState.Success) state.copy(activeTextSelection = sel) else state
+            }
+        }
+    }
+
+    fun updateTextSelection(pageIndex: Int, normX: Float, normY: Float) {
+        val current = (_uiState.value as? PdfUiState.Success)?.activeTextSelection
+        if (current == null || current.pageIndex != pageIndex) {
+            startTextSelection(pageIndex, normX, normY)
+            return
+        }
+        val anchor = current.anchorCharIndex
+        selectionJob?.cancel()
+        selectionJob = viewModelScope.launch {
+            val updated = documentRepository.pdfEngine.updateTextSelectionToNormPos(
+                pageIndex = pageIndex,
+                anchorCharIndex = anchor,
+                normX = normX,
+                normY = normY
+            )
+            if (updated != null) {
+                _uiState.update { state ->
+                    if (state is PdfUiState.Success) state.copy(activeTextSelection = updated) else state
+                }
+            }
+        }
+    }
+
+    fun clearTextSelection() {
+        selectionJob?.cancel()
+        _uiState.update { state ->
+            (state as? PdfUiState.Success)?.copy(activeTextSelection = null) ?: state
+        }
+    }
+
+    fun highlightSelectedText() {
+        val currentState = _uiState.value as? PdfUiState.Success ?: return
+        val sel = currentState.activeTextSelection ?: return
+        if (sel.rects.isEmpty()) return
+        viewModelScope.launch {
+            for (r in sel.rects) {
+                val annotation = PdfAnnotation(
+                    fileUri = currentState.uri.toString(),
+                    pageIndex = sel.pageIndex,
+                    type = AnnotationType.HIGHLIGHT,
+                    colorHex = "#FFEB3B",
+                    boundsLeftRatio = r.leftRatio,
+                    boundsTopRatio = r.topRatio,
+                    boundsWidthRatio = (r.rightRatio - r.leftRatio).coerceAtLeast(0.01f),
+                    boundsHeightRatio = (r.bottomRatio - r.topRatio).coerceAtLeast(0.01f)
+                )
+                documentRepository.savePdfAnnotation(annotation)
+            }
+            _uiState.update { state ->
+                (state as? PdfUiState.Success)?.copy(
+                    activeTextSelection = null,
+                    statusMessage = "Highlighted selection"
+                ) ?: state
+            }
+        }
+    }
+
+    fun renderTileForRegion(
+        pageIndex: Int,
+        leftRatio: Float,
+        topRatio: Float,
+        rightRatio: Float,
+        bottomRatio: Float,
+        fullPageTargetWidthPx: Int
+    ) {
+        tileJob?.cancel()
+        tileJob = viewModelScope.launch {
+            delay(80)
+            val tile = documentRepository.pdfEngine.renderPageRegion(
+                pageIndex = pageIndex,
+                leftRatio = leftRatio,
+                topRatio = topRatio,
+                rightRatio = rightRatio,
+                bottomRatio = bottomRatio,
+                fullPageTargetWidthPx = fullPageTargetWidthPx
+            )
+            if (tile != null) {
+                _uiState.update { state ->
+                    if (state is PdfUiState.Success) state.copy(activeTile = tile) else state
+                }
+            }
+        }
+    }
+
+    fun clearActiveTile() {
+        tileJob?.cancel()
+        _uiState.update { state ->
+            (state as? PdfUiState.Success)?.copy(activeTile = null) ?: state
+        }
     }
 
     fun selectTool(tool: AnnotationType?) {
@@ -402,8 +505,9 @@ class PdfViewModel(
     override fun onCleared() {
         super.onCleared()
         searchJob?.cancel()
+        tileJob?.cancel()
+        selectionJob?.cancel()
         pageCache.evictAll()
-        hiResCache.evictAll()
         documentRepository.pdfEngine.close()
     }
 }

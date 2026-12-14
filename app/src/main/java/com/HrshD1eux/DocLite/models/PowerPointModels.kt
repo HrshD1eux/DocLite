@@ -12,7 +12,8 @@ data class SlideElement(
     val positionXDp: Float = 16f,
     val positionYDp: Float = 16f,
     val fontSizeSp: Float = 18f,
-    val textColorHex: String = "#1C1B1F"
+    val textColorHex: String = "#1C1B1F",
+    val shapeId: String? = null
 )
 
 data class Slide(
@@ -23,7 +24,8 @@ data class Slide(
         SlideElement(type = ElementType.TITLE, textContent = "Title", fontSizeSp = 28f),
         SlideElement(type = ElementType.BODY_TEXT, textContent = "Tap to edit text", fontSizeSp = 18f)
     ),
-    val backgroundColorHex: String = "#FFFFFF"
+    val backgroundColorHex: String = "#FFFFFF",
+    val slideZipPath: String? = null
 )
 
 data class PresentationDocument(

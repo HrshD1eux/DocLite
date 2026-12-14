@@ -58,57 +58,6 @@ class WordPdfExporter(private val context: Context) {
         private const val UI_SP_TO_PDF_PT = 0.85f
     }
 
-    private class PdfPageSession(
-        private val pdfDoc: PdfDocument,
-        private val logicalPageNumber: Int
-    ) {
-        private var physicalPageIndex = 1
-        var currentPage: PdfDocument.Page
-            private set
-        var canvas: Canvas
-            private set
-        var y: Float = MARGIN_TOP
-
-        init {
-            val info = PdfDocument.PageInfo.Builder(PAGE_WIDTH_PT, PAGE_HEIGHT_PT, physicalPageIndex).create()
-            currentPage = pdfDoc.startPage(info)
-            canvas = currentPage.canvas
-            canvas.drawColor(Color.WHITE)
-        }
-
-        fun startContinuationPage(basePhysicalIndex: Int): Int {
-            drawFooter()
-            pdfDoc.finishPage(currentPage)
-            val nextIndex = basePhysicalIndex + 1
-            val info = PdfDocument.PageInfo.Builder(PAGE_WIDTH_PT, PAGE_HEIGHT_PT, nextIndex).create()
-            currentPage = pdfDoc.startPage(info)
-            canvas = currentPage.canvas
-            canvas.drawColor(Color.WHITE)
-            y = MARGIN_TOP
-            return nextIndex
-        }
-
-        fun finish() {
-            drawFooter()
-            pdfDoc.finishPage(currentPage)
-        }
-
-        private fun drawFooter() {
-            val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(64, 180, 188, 196)
-                strokeWidth = 0.6f
-            }
-            canvas.drawLine(MARGIN_H, FOOTER_Y - 14f, PAGE_WIDTH_PT - MARGIN_H, FOOTER_Y - 14f, linePaint)
-
-            val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(150, 100, 116, 139)
-                textSize = 9f
-                textAlign = Paint.Align.CENTER
-            }
-            canvas.drawText("$logicalPageNumber", PAGE_WIDTH_PT / 2f, FOOTER_Y, textPaint)
-        }
-    }
-
     suspend fun exportToPdfFile(
         document: WordDocument,
         targetFile: File,
@@ -166,16 +115,18 @@ class WordPdfExporter(private val context: Context) {
                 var page = pdfDoc.startPage(info)
                 var canvas = page.canvas
                 canvas.drawColor(Color.WHITE)
+                drawPageHeader(canvas, document.headerText)
                 var cursorY = MARGIN_TOP
 
                 val nextPage = {
-                    drawPageFooter(canvas, docPage.pageNumber)
+                    drawPageFooter(canvas, docPage.pageNumber, document.footerText)
                     pdfDoc.finishPage(page)
                     physicalPageIndex++
                     val contInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH_PT, PAGE_HEIGHT_PT, physicalPageIndex).create()
                     page = pdfDoc.startPage(contInfo)
                     canvas = page.canvas
                     canvas.drawColor(Color.WHITE)
+                    drawPageHeader(canvas, document.headerText)
                     cursorY = MARGIN_TOP
                     canvas
                 }
@@ -212,7 +163,7 @@ class WordPdfExporter(private val context: Context) {
                     }
                 }
 
-                drawPageFooter(canvas, docPage.pageNumber)
+                drawPageFooter(canvas, docPage.pageNumber, document.footerText)
                 pdfDoc.finishPage(page)
                 physicalPageIndex++
             }
@@ -266,7 +217,7 @@ class WordPdfExporter(private val context: Context) {
                                 }
                                 cs.beginText()
                                 cs.setFont(font, fontPt)
-                                cs.setNonStrokingColor(28, 27, 31)
+                                cs.setNonStrokingColor(28f / 255f, 27f / 255f, 31f / 255f)
                                 cs.newLineAtOffset(MARGIN_H, cursorY)
                                 cs.showText(wrapped)
                                 cs.endText()
@@ -285,7 +236,7 @@ class WordPdfExporter(private val context: Context) {
                                     }
                                     cs.beginText()
                                     cs.setFont(font, fontPt)
-                                    cs.setNonStrokingColor(30, 41, 59)
+                                    cs.setNonStrokingColor(30f / 255f, 41f / 255f, 59f / 255f)
                                     cs.newLineAtOffset(MARGIN_H, cursorY)
                                     cs.showText(wrapped)
                                     cs.endText()
@@ -311,7 +262,7 @@ class WordPdfExporter(private val context: Context) {
     private fun drawPdfBoxFooter(cs: PDPageContentStream, pageNumber: Int) {
         cs.beginText()
         cs.setFont(PDType1Font.HELVETICA, 9f)
-        cs.setNonStrokingColor(100, 116, 139)
+        cs.setNonStrokingColor(100f / 255f, 116f / 255f, 139f / 255f)
         cs.newLineAtOffset(PAGE_WIDTH_PT / 2f - 6f, 26f)
         cs.showText(pageNumber.toString())
         cs.endText()
@@ -361,7 +312,22 @@ class WordPdfExporter(private val context: Context) {
         return result
     }
 
-    private fun drawPageFooter(canvas: Canvas, pageNumber: Int) {
+    private fun drawPageHeader(canvas: Canvas, headerText: String?) {
+        if (headerText.isNullOrBlank()) return
+        val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(170, 100, 116, 139)
+            textSize = 8.5f
+            textAlign = Paint.Align.LEFT
+        }
+        canvas.drawText(headerText.take(110), MARGIN_H, (MARGIN_TOP - 14f).coerceAtLeast(18f), textPaint)
+        val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(60, 180, 188, 196)
+            strokeWidth = 0.5f
+        }
+        canvas.drawLine(MARGIN_H, MARGIN_TOP - 8f, PAGE_WIDTH_PT - MARGIN_H, MARGIN_TOP - 8f, linePaint)
+    }
+
+    private fun drawPageFooter(canvas: Canvas, pageNumber: Int, footerText: String? = null) {
         val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(64, 180, 188, 196)
             strokeWidth = 0.6f
@@ -373,7 +339,8 @@ class WordPdfExporter(private val context: Context) {
             textSize = 9f
             textAlign = Paint.Align.CENTER
         }
-        canvas.drawText("$pageNumber", PAGE_WIDTH_PT / 2f, FOOTER_Y, textPaint)
+        val label = if (!footerText.isNullOrBlank()) "$footerText  •  $pageNumber" else "$pageNumber"
+        canvas.drawText(label, PAGE_WIDTH_PT / 2f, FOOTER_Y, textPaint)
     }
 
     private fun drawParagraph(
@@ -463,12 +430,14 @@ class WordPdfExporter(private val context: Context) {
             else -> Layout.Alignment.ALIGN_NORMAL
         }
 
+        val indentPt = (paragraph.indentLevel * 12f).coerceIn(0f, 120f)
+        val layoutWidth = (CONTENT_WIDTH - indentPt).coerceAtLeast(100f).toInt()
         val layout = StaticLayout.Builder.obtain(
             spannable,
             0,
             spannable.length,
             basePaint,
-            CONTENT_WIDTH.toInt()
+            layoutWidth
         )
             .setAlignment(layoutAlign)
             .setLineSpacing(2.5f, 1.12f)
@@ -487,7 +456,7 @@ class WordPdfExporter(private val context: Context) {
         }
 
         canvas.save()
-        canvas.translate(MARGIN_H, y)
+        canvas.translate(MARGIN_H + indentPt, y)
         layout.draw(canvas)
         canvas.restore()
 
@@ -505,7 +474,7 @@ class WordPdfExporter(private val context: Context) {
         var activeCanvas = initialCanvas
         var y = startY + 4f
 
-        val numCols = table.rows.maxOfOrNull { it.cells.size } ?: 0
+        val numCols = table.rows.maxOfOrNull { r -> r.cells.sumOf { it.colSpan.coerceAtLeast(1) } } ?: 0
         val firstCellText = table.rows.firstOrNull()?.cells?.firstOrNull()?.text ?: ""
         val isCodeBlock = table.isCodeBlock ||
             (table.rows.size == 1 && numCols == 1 && (firstCellText.contains("#include") || firstCellText.lines().size > 3))
@@ -539,8 +508,14 @@ class WordPdfExporter(private val context: Context) {
         val vPad = if (!table.hasBorders) 5f else 4f
 
         for ((rIdx, row) in table.rows.withIndex()) {
+            var gridColIdx = 0
             val cellLayouts = row.cells.mapIndexed { cIdx, cell ->
-                val colW = colWidths.getOrElse(cIdx) { CONTENT_WIDTH / numCols.coerceAtLeast(1) }
+                val span = cell.colSpan.coerceAtLeast(1)
+                val colW = (0 until span).sumOf { offset ->
+                    colWidths.getOrElse(gridColIdx + offset) { CONTENT_WIDTH / numCols.coerceAtLeast(1) }.toDouble()
+                }.toFloat().coerceAtLeast(16f)
+                val startGridCol = gridColIdx
+                gridColIdx += span
                 val textWidth = (colW - hPad * 2f).coerceAtLeast(12f).toInt()
                 val isHeaderCell = cell.isHeader || (rIdx == 0 && cell.backgroundColorHex != null && !cell.backgroundColorHex.equals("#FFFFFF", ignoreCase = true))
 
@@ -550,11 +525,11 @@ class WordPdfExporter(private val context: Context) {
 
                 val cellAlign = when {
                     cell.alignment != TextAlignment.LEFT -> cell.alignment
-                    !table.hasBorders && numCols == 2 && cIdx == 0 -> TextAlignment.LEFT
-                    !table.hasBorders && numCols == 2 && cIdx == 1 -> TextAlignment.RIGHT
+                    !table.hasBorders && numCols == 2 && startGridCol == 0 && span == 1 -> TextAlignment.LEFT
+                    !table.hasBorders && numCols == 2 && startGridCol == 1 -> TextAlignment.RIGHT
                     isHeaderCell -> TextAlignment.CENTER
-                    cIdx == 0 && table.hasBorders -> TextAlignment.CENTER
-                    cIdx >= 2 && numCols >= 4 && table.hasBorders -> TextAlignment.CENTER
+                    startGridCol == 0 && span == 1 && table.hasBorders -> TextAlignment.CENTER
+                    startGridCol >= 2 && numCols >= 4 && table.hasBorders -> TextAlignment.CENTER
                     else -> TextAlignment.LEFT
                 }
                 val layoutAlign = when (cellAlign) {
@@ -567,7 +542,7 @@ class WordPdfExporter(private val context: Context) {
                     buildBorderlessMultiLineCellText(cell.text, cellFontPt)
                 } else {
                     SpannableStringBuilder(cell.text).apply {
-                        val isBold = isHeaderCell || cell.isBold || (cIdx == 0 && table.hasBorders)
+                        val isBold = isHeaderCell || cell.isBold || (startGridCol == 0 && table.hasBorders)
                         if (isBold && length > 0) {
                             setSpan(StyleSpan(Typeface.BOLD), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         }
@@ -578,7 +553,7 @@ class WordPdfExporter(private val context: Context) {
                 }
 
                 val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                    textSize = if (numCols == 5 && cIdx == 2 && !isHeaderCell) (cellFontPt * 0.88f) else cellFontPt
+                    textSize = if (numCols == 5 && startGridCol == 2 && !isHeaderCell) (cellFontPt * 0.88f) else cellFontPt
                     color = fgColor
                 }
 
@@ -587,10 +562,10 @@ class WordPdfExporter(private val context: Context) {
                     .setLineSpacing(1.5f, 1.08f)
                     .build()
 
-                Triple(layout, bgColor, colW)
+                Pair(Pair(layout, bgColor), Pair(colW, cell.vMerge == com.HrshD1eux.DocLite.models.VerticalMergeState.CONTINUE))
             }
 
-            val rowHeight = (cellLayouts.maxOfOrNull { it.first.height } ?: 14) + (vPad * 2f)
+            val rowHeight = (cellLayouts.maxOfOrNull { it.first.first.height } ?: 14) + (vPad * 2f)
             if (y + rowHeight > MAX_CONTENT_Y && y > MARGIN_TOP + 24f) {
                 val next = onPageOverflow()
                 activeCanvas = next.first
@@ -598,14 +573,22 @@ class WordPdfExporter(private val context: Context) {
             }
 
             var cellX = MARGIN_H
-            for ((layout, bgColor, colW) in cellLayouts) {
+            for ((layoutAndBg, wAndVMerge) in cellLayouts) {
+                val (layout, bgColor) = layoutAndBg
+                val (colW, isVMergeContinue) = wAndVMerge
                 val rect = RectF(cellX, y, cellX + colW, y + rowHeight)
                 if (bgColor != null) {
                     bgPaint.color = bgColor
                     activeCanvas.drawRect(rect, bgPaint)
                 }
                 if (table.hasBorders) {
-                    activeCanvas.drawRect(rect, borderPaint)
+                    if (!isVMergeContinue) {
+                        activeCanvas.drawRect(rect, borderPaint)
+                    } else {
+                        activeCanvas.drawLine(rect.left, rect.top, rect.left, rect.bottom, borderPaint)
+                        activeCanvas.drawLine(rect.right, rect.top, rect.right, rect.bottom, borderPaint)
+                        activeCanvas.drawLine(rect.left, rect.bottom, rect.right, rect.bottom, borderPaint)
+                    }
                 }
                 val textYOffset = y + (rowHeight - layout.height) / 2f
                 activeCanvas.save()

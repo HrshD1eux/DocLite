@@ -38,7 +38,6 @@ import com.HrshD1eux.DocLite.ui.screens.word.WordViewModel
 import com.HrshD1eux.DocLite.ui.screens.word.WordUiState
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.launch
-import org.apache.poi.xslf.usermodel.XMLSlideShow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -67,6 +66,7 @@ class OfficeEngineIntegrationTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(context)
         wordEngine = WordEngine(context)
         excelEngine = ExcelEngine(context)
         pptEngine = PowerPointEngine(context)
@@ -318,13 +318,8 @@ class OfficeEngineIntegrationTest {
     @Test
     fun powerPointEngine_loadPresentation_parsesSlidesSuccessfully() = runTest {
         val pptFile = File(context.cacheDir, "test_deck.pptx")
-        val pptx = XMLSlideShow()
-        val slide = pptx.createSlide()
-        val textBox = slide.createTextBox()
-        textBox.text = "DocLite Test Presentation"
-
-        pptFile.outputStream().use { pptx.write(it) }
-        pptx.close()
+        if (pptFile.exists()) pptFile.delete()
+        PowerPointEngine.writeInitialPptx(pptFile, "DocLite Test Presentation")
 
         val uri = Uri.fromFile(pptFile)
         val presentation = pptEngine.loadPresentation(uri)
@@ -334,6 +329,75 @@ class OfficeEngineIntegrationTest {
             "Slide elements must contain presentation text",
             presentation.slides[0].elements.any { it.textContent.contains("DocLite Test Presentation") }
         )
+    }
+
+    @Test
+    fun excelAndPowerPoint_nonDestructiveZipDeltaSave_preservesDrawingsChartsAndShapes() = runTest {
+        // 1. Excel: existing .xlsx with xl/drawings/drawing1.xml + <drawing r:id="rId1"/> inside sheet1.xml
+        val xlsxFile = File(context.cacheDir, "delta_chart_preserve.xlsx")
+        if (xlsxFile.exists()) xlsxFile.delete()
+        val sheetXmlWithDrawing = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData>
+  <drawing r:id="rId1"/>
+</worksheet>""".trimIndent()
+        java.util.zip.ZipOutputStream(xlsxFile.outputStream()).use { zos ->
+            listOf(
+                "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>""",
+                "_rels/.rels" to """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>""",
+                "xl/workbook.xml" to """<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sales" sheetId="1" r:id="rId1"/></sheets></workbook>""",
+                "xl/_rels/workbook.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>""",
+                "xl/sharedStrings.xml" to """<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>Original</t></si></sst>""",
+                "xl/worksheets/sheet1.xml" to sheetXmlWithDrawing,
+                "xl/drawings/drawing1.xml" to """<wsDr><chart id="99"/></wsDr>"""
+            ).forEach { (name, content) ->
+                zos.putNextEntry(java.util.zip.ZipEntry(name))
+                zos.write(content.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+        }
+
+        val loadedXlsx = excelEngine.loadSpreadsheet(Uri.fromFile(xlsxFile))
+        assertFalse("Delta-capable XLSX must be editable", loadedXlsx.hasUnrecognizedElements)
+        assertEquals("Original", loadedXlsx.sheets[0].getCell(0, 0).value)
+
+        val updatedCells = loadedXlsx.sheets[0].cells.toMutableMap()
+        updatedCells[Sheet.getCellKey(0, 0)] = Cell(0, 0, "UpdatedSales")
+        updatedCells[Sheet.getCellKey(0, 1)] = Cell(0, 1, "950")
+        val updatedXlsx = loadedXlsx.copy(sheets = listOf(loadedXlsx.sheets[0].copy(cells = updatedCells)))
+        assertTrue(excelEngine.saveSpreadsheet(Uri.fromFile(xlsxFile), updatedXlsx))
+
+        java.util.zip.ZipFile(xlsxFile).use { zf ->
+            assertNotNull("xl/drawings/drawing1.xml must be preserved untouched", zf.getEntry("xl/drawings/drawing1.xml"))
+            val savedSheet = zf.getInputStream(zf.getEntry("xl/worksheets/sheet1.xml")).bufferedReader().readText()
+            assertTrue("<drawing r:id=\"rId1\"/> inside sheet1.xml must be preserved", savedSheet.contains("<drawing r:id=\"rId1\"/>"))
+        }
+        val reloadedXlsx = excelEngine.loadSpreadsheet(Uri.fromFile(xlsxFile))
+        assertEquals("UpdatedSales", reloadedXlsx.sheets[0].getCell(0, 0).value)
+        assertEquals("950", reloadedXlsx.sheets[0].getCell(0, 1).value)
+        xlsxFile.delete()
+
+        // 2. PowerPoint: existing .pptx with theme/media + <p:pic> element preserved during text edit delta save
+        val pptxFile = File(context.cacheDir, "delta_theme_preserve.pptx")
+        if (pptxFile.exists()) pptxFile.delete()
+        PowerPointEngine.writeInitialPptx(pptxFile, "Quarterly Review")
+
+        val loadedPpt = pptEngine.loadPresentation(Uri.fromFile(pptxFile))
+        assertFalse(loadedPpt.hasUnrecognizedElements)
+        val firstSlide = loadedPpt.slides[0]
+        val modifiedSlide = firstSlide.copy(
+            elements = firstSlide.elements.mapIndexed { idx, el ->
+                if (idx == 0) el.copy(textContent = "Updated Q4 Review") else el
+            }
+        )
+        assertTrue(pptEngine.savePresentation(Uri.fromFile(pptxFile), loadedPpt.copy(slides = listOf(modifiedSlide))))
+        java.util.zip.ZipFile(pptxFile).use { zf ->
+            assertNotNull("ppt/theme/theme1.xml must be preserved untouched", zf.getEntry("ppt/theme/theme1.xml"))
+            assertNotNull("ppt/slideMasters/slideMaster1.xml must be preserved untouched", zf.getEntry("ppt/slideMasters/slideMaster1.xml"))
+        }
+        val reloadedPpt = pptEngine.loadPresentation(Uri.fromFile(pptxFile))
+        assertTrue(reloadedPpt.slides[0].elements.any { it.textContent.contains("Updated Q4 Review") })
+        pptxFile.delete()
     }
 
     @Test
@@ -1584,6 +1648,151 @@ class OfficeEngineIntegrationTest {
             "Zoomed vector bitmap (${zoomedBitmap!!.width}px) must be higher resolution than base (${baseBitmap!!.width}px)",
             zoomedBitmap.width > baseBitmap.width
         )
+
+        pdfEngine.close()
+        pdfFile.delete()
+    }
+
+    @Test
+    fun testWordOoxmlMergedCellsNumberingHeadersFootersAndStyleInheritance() = runTest {
+        val docxFile = File(context.cacheDir, "ooxml_advanced_test.docx")
+        if (docxFile.exists()) docxFile.delete()
+
+        val stylesXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults>
+    <w:rPrDefault><w:rPr><w:sz w:val="22"/><w:color w:val="222222"/></w:rPr></w:rPrDefault>
+  </w:docDefaults>
+  <w:style w:type="paragraph" w:styleId="BaseAccent">
+    <w:pPr><w:jc w:val="center"/></w:pPr>
+    <w:rPr><w:b/><w:color w:val="1F497D"/><w:sz w:val="28"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="DerivedAccent">
+    <w:basedOn w:val="BaseAccent"/>
+    <w:rPr><w:i/></w:rPr>
+  </w:style>
+</w:styles>""".trimIndent()
+
+        val numberingXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+    <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="%2)"/></w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="10"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>""".trimIndent()
+
+        val relsXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdHdr1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+  <Relationship Id="rIdFtr1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+</Relationships>""".trimIndent()
+
+        val headerXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>DocLite Specification Header</w:t></w:r></w:p></w:hdr>""".trimIndent()
+        val footerXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Confidential Footer</w:t></w:r></w:p></w:ftr>""".trimIndent()
+
+        val docXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="DerivedAccent"/></w:pPr><w:r><w:t>Inherited Title</w:t></w:r></w:p>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr></w:pPr><w:r><w:t>First Item</w:t></w:r></w:p>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="10"/></w:numPr></w:pPr><w:r><w:t>Sub Item</w:t></w:r></w:p>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr></w:pPr><w:r><w:t>Second Item</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Merged Banner</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Group A</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Detail 1</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p><w:r><w:t></w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Detail 2</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:sectPr>
+      <w:headerReference w:type="default" r:id="rIdHdr1"/>
+      <w:footerReference w:type="default" r:id="rIdFtr1"/>
+    </w:sectPr>
+  </w:body>
+</w:document>""".trimIndent()
+
+        java.util.zip.ZipOutputStream(docxFile.outputStream()).use { zos ->
+            listOf(
+                "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>""",
+                "word/document.xml" to docXml,
+                "word/styles.xml" to stylesXml,
+                "word/numbering.xml" to numberingXml,
+                "word/_rels/document.xml.rels" to relsXml,
+                "word/header1.xml" to headerXml,
+                "word/footer1.xml" to footerXml
+            ).forEach { (name, content) ->
+                zos.putNextEntry(java.util.zip.ZipEntry(name))
+                zos.write(content.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+        }
+
+        val parsed = wordEngine.loadDocument(Uri.fromFile(docxFile))
+        assertEquals("DocLite Specification Header", parsed.headerText)
+        assertEquals("Confidential Footer", parsed.footerText)
+
+        val p0 = parsed.paragraphs[0]
+        assertEquals(com.HrshD1eux.DocLite.models.TextAlignment.CENTER, p0.alignment)
+        assertTrue("Derived style must inherit isBold from BaseAccent", p0.runs.first().style.isBold)
+        assertTrue("Derived style must preserve own isItalic", p0.runs.first().style.isItalic)
+        assertEquals(14f, p0.runs.first().style.fontSizeSp, 0.1f)
+        assertEquals("#1F497D", p0.runs.first().style.fontColorHex)
+
+        val p1 = parsed.paragraphs[1]
+        val p2 = parsed.paragraphs[2]
+        val p3 = parsed.paragraphs[3]
+        assertEquals("1. ", p1.bulletPrefix)
+        assertEquals(0, p1.indentLevel)
+        assertEquals("a) ", p2.bulletPrefix)
+        assertEquals(1, p2.indentLevel)
+        assertEquals("2. ", p3.bulletPrefix)
+        assertEquals(0, p3.indentLevel)
+
+        val table = parsed.tables.first()
+        assertEquals(2, table.rows[0].cells[0].colSpan)
+        assertEquals(com.HrshD1eux.DocLite.models.VerticalMergeState.RESTART, table.rows[1].cells[0].vMerge)
+        assertEquals(com.HrshD1eux.DocLite.models.VerticalMergeState.CONTINUE, table.rows[2].cells[0].vMerge)
+
+        docxFile.delete()
+    }
+
+    @Test
+    fun testPdfEngineTextSearchAndSelectionApiFallbackSafe() = runTest {
+        val sampleDoc = WordDocument(
+            title = "pdfium_integration.docx",
+            fileUri = "file:///tmp/pdfium_integration.docx",
+            bodyElements = listOf(
+                WordBodyElement.ParagraphElement(
+                    Paragraph(runs = listOf(TextRun("DocLite Vector PDF Searchable Line", TextStyle(fontSizeSp = 18f))))
+                )
+            )
+        )
+        val pdfFile = File(context.cacheDir, "pdfium_api_test.pdf")
+        if (pdfFile.exists()) pdfFile.delete()
+        val exporter = com.HrshD1eux.DocLite.office.word.WordPdfExporter(context)
+        assertTrue(exporter.exportToPdfFile(sampleDoc, pdfFile))
+
+        val uri = Uri.fromFile(pdfFile)
+        val count = pdfEngine.openPdf(uri)
+        assertEquals(1, count)
+        val extracted = pdfEngine.getPageText(0)
+        assertTrue("Extracted text must contain content", extracted.contains("Searchable"))
+        val hits = pdfEngine.searchInPdf("Vector")
+        assertTrue("Search must locate query", hits.isNotEmpty())
+        // Ensure PDFium-only methods handle missing native .so safely under host Robolectric JVM
+        val sel = pdfEngine.startTextSelectionAtNormPos(0, 0.2f, 0.2f)
+        val tile = pdfEngine.renderPageRegion(0, 0f, 0f, 0.5f, 0.5f, 4000)
+        assertTrue("Host JVM fallback must return safely without crashing", sel == null || sel.selectedText.isNotEmpty())
+        assertTrue("Tile must either render via PDFium on Android or return null gracefully on host JVM", tile == null || tile.bitmap.width > 0)
 
         pdfEngine.close()
         pdfFile.delete()

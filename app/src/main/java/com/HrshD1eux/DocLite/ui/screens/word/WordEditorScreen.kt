@@ -875,6 +875,21 @@ fun WordEditorScreen(
                                                     .fillMaxWidth()
                                                     .padding(horizontal = 14.dp, vertical = 20.dp)
                                             ) {
+                                                if (!uiState.document.headerText.isNullOrBlank()) {
+                                                    Text(
+                                                        text = uiState.document.headerText!!,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = Color.Gray.copy(alpha = 0.72f),
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(bottom = 6.dp)
+                                                    )
+                                                    HorizontalDivider(
+                                                        modifier = Modifier.padding(bottom = 8.dp),
+                                                        thickness = 0.5.dp,
+                                                        color = Color.LightGray.copy(alpha = 0.3f)
+                                                    )
+                                                }
                                                 val pageBlocks = remember(page.elements, uiState.isEditing) {
                                                     if (uiState.isEditing) groupElementsIntoEditableBlocks(page.elements)
                                                     else page.elements.map { DocRenderBlock.SingleElement(it) }
@@ -929,8 +944,13 @@ fun WordEditorScreen(
                                                     modifier = Modifier.fillMaxWidth(),
                                                     contentAlignment = Alignment.Center
                                                 ) {
+                                                    val footerLabel = if (!uiState.document.footerText.isNullOrBlank()) {
+                                                        "${uiState.document.footerText} • ${page.pageNumber}"
+                                                    } else {
+                                                        "${page.pageNumber}"
+                                                    }
                                                     Text(
-                                                        text = "${page.pageNumber}",
+                                                        text = footerLabel,
                                                         style = MaterialTheme.typography.labelSmall,
                                                         color = Color.Gray.copy(alpha = 0.6f)
                                                     )
@@ -1765,6 +1785,7 @@ private fun ViewModeParagraph(paragraph: Paragraph, fontScale: Float = 1.0f) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(
+                start = (paragraph.indentLevel * 18).dp,
                 top = paragraph.spacingBeforeDp?.dp ?: when {
                     paragraph.isHeader -> 6.dp
                     isBlankPara -> 2.dp
@@ -1786,7 +1807,7 @@ private fun ViewModeParagraph(paragraph: Paragraph, fontScale: Float = 1.0f) {
 }
 
 internal fun computeColumnWeights(table: WordTable): List<Float> {
-    val numCols = table.rows.maxOfOrNull { it.cells.size } ?: 0
+    val numCols = table.rows.maxOfOrNull { r -> r.cells.sumOf { it.colSpan.coerceAtLeast(1) } } ?: 0
     if (numCols == 0) return emptyList()
 
     if (numCols == 2) {
@@ -1795,13 +1816,16 @@ internal fun computeColumnWeights(table: WordTable): List<Float> {
 
     val maxLens = IntArray(numCols) { 0 }
     for (row in table.rows) {
-        row.cells.forEachIndexed { cIdx, cell ->
-            if (cIdx < numCols) {
-                val len = cell.text.trim().length
-                if (len > maxLens[cIdx]) {
-                    maxLens[cIdx] = len
+        var gridCol = 0
+        for (cell in row.cells) {
+            val span = cell.colSpan.coerceAtLeast(1)
+            if (gridCol < numCols) {
+                val perColLen = (cell.text.trim().length / span).coerceAtLeast(1)
+                if (perColLen > maxLens[gridCol]) {
+                    maxLens[gridCol] = perColLen
                 }
             }
+            gridCol += span
         }
     }
 
@@ -1856,7 +1880,7 @@ private fun InteractiveTableCard(
 ) {
     if (table.rows.isEmpty()) return
 
-    val numCols = table.rows.maxOfOrNull { it.cells.size } ?: 0
+    val numCols = table.rows.maxOfOrNull { r -> r.cells.sumOf { it.colSpan.coerceAtLeast(1) } } ?: 0
 
     // Render single-cell code tables (like C source code in practicals) as code container
     if (table.isCodeBlock || (table.rows.size == 1 && table.rows[0].cells.size == 1 && (table.rows[0].cells[0].text.contains("#include") || table.rows[0].cells[0].text.lines().size > 3))) {
@@ -1938,8 +1962,14 @@ private fun InteractiveTableCard(
                             .height(IntrinsicSize.Min),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        var gridColIdx = 0
                         row.cells.forEachIndexed { cIdx, cell ->
-                            val colWeight = colWeights.getOrElse(cIdx) { 1f }
+                            val span = cell.colSpan.coerceAtLeast(1)
+                            val colWeight = (0 until span).sumOf { offset ->
+                                colWeights.getOrElse(gridColIdx + offset) { 1f }.toDouble()
+                            }.toFloat().coerceAtLeast(0.5f)
+                            val cellStartCol = gridColIdx
+                            gridColIdx += span
                             val isHeaderCell = cell.isHeader || (rIdx == 0 && cell.backgroundColorHex != null && !cell.backgroundColorHex.equals("#FFFFFF", ignoreCase = true))
 
                             // Exact background color from Word XML; transparent if not specified
@@ -1975,21 +2005,26 @@ private fun InteractiveTableCard(
 
                             val cellAlignment = when {
                                 cell.alignment != TextAlignment.LEFT -> cell.alignment.toComposeTextAlign()
-                                !table.hasBorders && numCols == 2 && cIdx == 0 -> TextAlign.Start
-                                !table.hasBorders && numCols == 2 && cIdx == 1 -> TextAlign.End
+                                !table.hasBorders && numCols == 2 && cellStartCol == 0 && span == 1 -> TextAlign.Start
+                                !table.hasBorders && numCols == 2 && cellStartCol == 1 -> TextAlign.End
                                 isHeaderCell -> TextAlign.Center
-                                cIdx == 0 && table.hasBorders -> TextAlign.Center
-                                cIdx >= 2 && numCols >= 4 && table.hasBorders -> TextAlign.Center
+                                cellStartCol == 0 && span == 1 && table.hasBorders -> TextAlign.Center
+                                cellStartCol >= 2 && numCols >= 4 && table.hasBorders -> TextAlign.Center
                                 else -> TextAlign.Start
                             }
 
                             val cellWeight = when {
-                                isHeaderCell || cell.isBold || (cIdx == 0 && table.hasBorders) -> FontWeight.Bold
-                                cIdx == 3 && numCols >= 4 -> FontWeight.SemiBold
+                                isHeaderCell || cell.isBold || (cellStartCol == 0 && table.hasBorders) -> FontWeight.Bold
+                                cellStartCol == 3 && numCols >= 4 -> FontWeight.SemiBold
                                 else -> FontWeight.Normal
                             }
 
-                            val cellBorderModifier = if (table.hasBorders) Modifier.border(0.5.dp, Color(0xFFD0D7DE)) else Modifier
+                            val isVMergeContinue = cell.vMerge == com.HrshD1eux.DocLite.models.VerticalMergeState.CONTINUE
+                            val cellBorderModifier = if (table.hasBorders && !isVMergeContinue) {
+                                Modifier.border(0.5.dp, Color(0xFFD0D7DE))
+                            } else {
+                                Modifier
+                            }
 
                             val cellModifier = if (needsHorizontalScroll) {
                                 val minW = when {
@@ -2307,8 +2342,9 @@ internal fun paginateDocumentElements(bodyElements: List<WordBodyElement>): List
         }
 
         // Large Code Block split: if code has >= 73 lines, Word flows it to a separate page so it doesn't cram with Title & Algo!
-        if (isCodeBlock && element is WordBodyElement.TableElement) {
-            val codeLines = element.table.rows.firstOrNull()?.cells?.firstOrNull()?.text?.lines()?.size ?: 1
+        if (isCodeBlock) {
+            val tblElem = element as? WordBodyElement.TableElement
+            val codeLines = tblElem?.table?.rows?.firstOrNull()?.cells?.firstOrNull()?.text?.lines()?.size ?: 1
             if (codeLines >= 73) {
                 val hasContentBefore = currentElements.any { item ->
                     item.element is WordBodyElement.TableElement || (item.element is WordBodyElement.ParagraphElement && item.element.paragraph.getPlainText().isNotBlank())

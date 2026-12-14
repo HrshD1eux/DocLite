@@ -11,11 +11,9 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.text.PDFTextStripper
+import com.HrshD1eux.DocLite.office.excel.ExcelEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.apache.poi.ss.usermodel.CellType
-import org.apache.poi.ss.usermodel.DateUtil
-import org.apache.poi.ss.usermodel.WorkbookFactory
 import java.io.InputStreamReader
 
 class PasswordRequiredException(message: String) : Exception(message)
@@ -210,47 +208,24 @@ class BankStatementParser(private val context: Context) {
         return rows
     }
 
-    private fun parseExcelRows(uri: Uri, password: String?): List<List<String>> {
+    private suspend fun parseExcelRows(uri: Uri, password: String?): List<List<String>> {
         val resultRows = mutableListOf<List<String>>()
-        
-        UriResolver.openInputStream(context, uri)?.use { inputStream ->
-            val workbook = if (password.isNullOrEmpty()) {
-                WorkbookFactory.create(inputStream)
-            } else {
-                WorkbookFactory.create(inputStream, password)
-            }
-            
-            val sheet = workbook.getSheetAt(0)
-            for (row in sheet) {
-                val rowData = mutableListOf<String>()
-                val lastCol = row.lastCellNum.toInt()
-                for (cn in 0 until lastCol) {
-                    val cell = row.getCell(cn)
-                    if (cell == null) {
-                        rowData.add("")
-                    } else {
-                        val value = when (cell.cellType) {
-                            CellType.STRING -> cell.stringCellValue
-                            CellType.NUMERIC -> {
-                                if (DateUtil.isCellDateFormatted(cell)) {
-                                    cell.dateCellValue?.toString() ?: ""
-                                } else {
-                                    val num = cell.numericCellValue
-                                    if (num == num.toLong().toDouble()) num.toLong().toString() else num.toString()
-                                }
-                            }
-                            CellType.BOOLEAN -> cell.booleanCellValue.toString()
-                            CellType.FORMULA -> cell.cellFormula
-                            else -> ""
-                        }
-                        rowData.add(value)
-                    }
-                }
-                if (rowData.any { it.isNotBlank() }) {
-                    resultRows.add(rowData)
+        val spreadsheet = ExcelEngine(context).loadSpreadsheet(uri, password)
+        val sheet = spreadsheet.sheets.firstOrNull() ?: return resultRows
+        val maxRow = sheet.cells.values.maxOfOrNull { it.row } ?: -1
+        val maxCol = sheet.cells.values.maxOfOrNull { it.col } ?: -1
+        for (r in 0..maxRow) {
+            val rowData = (0..maxCol).map { c ->
+                val cell = sheet.cells[com.HrshD1eux.DocLite.models.Sheet.getCellKey(r, c)]
+                when {
+                    cell == null -> ""
+                    cell.formula.isNotBlank() && cell.evaluatedValue.isNotBlank() -> cell.evaluatedValue
+                    else -> cell.value
                 }
             }
-            workbook.close()
+            if (rowData.any { it.isNotBlank() }) {
+                resultRows.add(rowData)
+            }
         }
         return resultRows
     }

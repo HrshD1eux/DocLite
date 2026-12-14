@@ -8,6 +8,7 @@ import com.HrshD1eux.DocLite.models.Paragraph
 import com.HrshD1eux.DocLite.models.TextAlignment
 import com.HrshD1eux.DocLite.models.TextRun
 import com.HrshD1eux.DocLite.models.TextStyle
+import com.HrshD1eux.DocLite.models.VerticalMergeState
 import com.HrshD1eux.DocLite.models.WordBodyElement
 import com.HrshD1eux.DocLite.models.WordDocument
 import com.HrshD1eux.DocLite.models.WordTable
@@ -16,13 +17,6 @@ import com.HrshD1eux.DocLite.models.WordTableRow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import org.apache.poi.openxml4j.opc.OPCPackage
-import org.apache.poi.openxml4j.opc.PackageAccess
-import org.apache.poi.xwpf.usermodel.IBodyElement
-import org.apache.poi.xwpf.usermodel.ParagraphAlignment
-import org.apache.poi.xwpf.usermodel.XWPFDocument
-import org.apache.poi.xwpf.usermodel.XWPFParagraph
-import org.apache.poi.xwpf.usermodel.XWPFTable
 import org.apache.poi.hwpf.HWPFDocument
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
@@ -175,21 +169,7 @@ class WordEngine(private val context: Context) {
                 try {
                     return@withTimeout extractAndParseDocxFallback(tempFile, fileName, uri.toString())
                 } catch (t: Throwable) {
-                    Log.w(TAG, "Zip fallback parser failed for $fileName (${t.message}). Attempting POI fallback.", t)
-                }
-
-                // Attempt 3: Apache POI fallback with configured context ClassLoader
-                val originalClassLoader = Thread.currentThread().contextClassLoader
-                try {
-                    Thread.currentThread().contextClassLoader = WordEngine::class.java.classLoader
-                    val doc = loadViaPoi(tempFile, fileName, uri)
-                    if (doc != null) {
-                        return@withTimeout doc
-                    }
-                } catch (t: Throwable) {
-                    Log.e(TAG, "Apache POI also failed to load $fileName (${t.message})", t)
-                } finally {
-                    Thread.currentThread().contextClassLoader = originalClassLoader
+                    Log.w(TAG, "Zip fallback parser failed for $fileName (${t.message})", t)
                 }
 
                 throw IllegalArgumentException("Unsupported or corrupted Word document format. Unable to parse $fileName.")
@@ -494,8 +474,9 @@ class WordEngine(private val context: Context) {
         var topLevelParaIndex = 0
         var topLevelTableIndex = 0
 
-        // Parse relationships to map rId -> media path
+        // Parse relationships to map rId -> media path and header/footer parts
         val imageRelsMap = mutableMapOf<String, String>()
+        val allDocRelsMap = mutableMapOf<String, Pair<String, String>>()
         val relsEntry = zipFile.getEntry("word/_rels/document.xml.rels")
             ?: zipFile.entries().asSequence().firstOrNull {
                 it.name.replace('\\', '/').trimStart('/').equals("word/_rels/document.xml.rels", ignoreCase = true)
@@ -522,14 +503,22 @@ class WordEngine(private val context: Context) {
                                     else if (attrName.equals("Type", ignoreCase = true)) type = attrVal
                                     else if (attrName.equals("Target", ignoreCase = true)) target = attrVal
                                 }
-                                if (type.contains("image", ignoreCase = true) && !rId.isNullOrBlank() && target.isNotBlank()) {
-                                    val normalizedPath = when {
-                                        target.contains("media/") -> "word/media/" + target.substringAfter("media/")
+                                if (!rId.isNullOrBlank() && target.isNotBlank()) {
+                                    val wordRelativeTarget = when {
                                         target.startsWith("/word/") -> target.removePrefix("/")
                                         target.startsWith("word/") -> target
-                                        else -> "word/media/" + target.substringAfterLast('/')
+                                        else -> "word/${target.trimStart('/')}"
                                     }
-                                    imageRelsMap[rId] = normalizedPath
+                                    allDocRelsMap[rId] = type to wordRelativeTarget
+                                    if (type.contains("image", ignoreCase = true)) {
+                                        val normalizedPath = when {
+                                            target.contains("media/") -> "word/media/" + target.substringAfter("media/")
+                                            target.startsWith("/word/") -> target.removePrefix("/")
+                                            target.startsWith("word/") -> target
+                                            else -> "word/media/" + target.substringAfterLast('/')
+                                        }
+                                        imageRelsMap[rId] = normalizedPath
+                                    }
                                 }
                             }
                         }
@@ -604,6 +593,23 @@ class WordEngine(private val context: Context) {
                 Log.w(TAG, "Failed to parse word/styles.xml", e)
             }
         }
+        val docDefaultStyle = stylesMap["__docDefaults__"]
+
+        val numberingEntry = zipFile.getEntry("word/numbering.xml")
+            ?: zipFile.entries().asSequence().firstOrNull { it.name.endsWith("numbering.xml", ignoreCase = true) }
+        val numberingResolver = if (numberingEntry != null) {
+            try {
+                val numXml = zipFile.getInputStream(numberingEntry).bufferedReader(Charsets.UTF_8).readText()
+                parseDocxNumbering(numXml)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to parse word/numbering.xml", e)
+                DocxNumberingResolver()
+            }
+        } else {
+            DocxNumberingResolver()
+        }
+
+        val (headerText, footerText) = extractHeadersAndFooters(zipFile, sectPrXml, allDocRelsMap)
 
         val bodyElements = mutableListOf<WordBodyElement>()
         var wordCount = 0
@@ -633,28 +639,36 @@ class WordEngine(private val context: Context) {
         var currentCellColorHex: String? = null
         var currentCellAlignment = TextAlignment.LEFT
         var currentCellBold = false
+        var currentCellColSpan = 1
+        var currentCellVMerge = VerticalMergeState.NONE
 
         var insideParagraph = false
         var paraAlignment = TextAlignment.LEFT
         var isHeader = false
         var headerLevel = 0
         var bulletPrefix: String? = null
+        var paraIndentLevel = 0
         var hasPageBreakBefore = false
         var isStandalonePageBreak = false
         val currentRuns = mutableListOf<TextRun>()
 
         var insidePPr = false
-        var pDefaultBold = false
-        var pDefaultItalic = false
-        var pDefaultUnderline = false
-        var pDefaultFontSize = 12f  // Word default body text = 12pt
-        var pDefaultColor = "#1C1B1F"
+        var insideNumPr = false
+        var currentNumId: String? = null
+        var currentIlvl = 0
+        var styleNumId: String? = null
+        var styleIlvl = 0
+        var pDefaultBold = docDefaultStyle?.isBold ?: false
+        var pDefaultItalic = docDefaultStyle?.isItalic ?: false
+        var pDefaultUnderline = docDefaultStyle?.isUnderline ?: false
+        var pDefaultFontSize = docDefaultStyle?.fontSizeSp ?: 12f
+        var pDefaultColor = docDefaultStyle?.fontColorHex ?: "#1C1B1F"
 
         var insideRun = false
         var isBold = false
         var isItalic = false
         var isUnderline = false
-        var fontSizeSp = 12f  // Word default = 12pt
+        var fontSizeSp = 12f
         var fontColorHex = "#1C1B1F"
         var highlightColorHex: String? = null
         var insideTextTag = false
@@ -737,26 +751,49 @@ class WordEngine(private val context: Context) {
                                 currentCellColorHex = null
                                 currentCellAlignment = TextAlignment.LEFT
                                 currentCellBold = false
+                                currentCellColSpan = 1
+                                currentCellVMerge = VerticalMergeState.NONE
+                            }
+                        }
+                        "gridSpan" -> {
+                            if (insideTableCell) {
+                                currentCellColSpan = getValAttr(parser)?.toIntOrNull()?.coerceIn(1, 24) ?: 1
+                            }
+                        }
+                        "vMerge" -> {
+                            if (insideTableCell) {
+                                val vAttr = getValAttr(parser)
+                                currentCellVMerge = if (vAttr.equals("restart", ignoreCase = true)) {
+                                    VerticalMergeState.RESTART
+                                } else {
+                                    VerticalMergeState.CONTINUE
+                                }
                             }
                         }
                         "p" -> {
                             insideParagraph = true
-                            paraAlignment = TextAlignment.LEFT
+                            paraAlignment = docDefaultStyle?.alignment ?: TextAlignment.LEFT
                             isHeader = false
                             headerLevel = 0
                             bulletPrefix = null
+                            paraIndentLevel = 0
                             hasPageBreakBefore = false
                             isStandalonePageBreak = false
-                            pSpacingBeforeDp = null
-                            pSpacingAfterDp = null
+                            pSpacingBeforeDp = docDefaultStyle?.spacingBeforeDp
+                            pSpacingAfterDp = docDefaultStyle?.spacingAfterDp
                             currentRuns.clear()
 
                             insidePPr = false
-                            pDefaultBold = false
-                            pDefaultItalic = false
-                            pDefaultUnderline = false
-                            pDefaultFontSize = 12f  // Word default body text = 12pt
-                            pDefaultColor = "#1C1B1F"
+                            insideNumPr = false
+                            currentNumId = null
+                            currentIlvl = 0
+                            styleNumId = null
+                            styleIlvl = 0
+                            pDefaultBold = docDefaultStyle?.isBold ?: false
+                            pDefaultItalic = docDefaultStyle?.isItalic ?: false
+                            pDefaultUnderline = docDefaultStyle?.isUnderline ?: false
+                            pDefaultFontSize = docDefaultStyle?.fontSizeSp ?: 12f
+                            pDefaultColor = docDefaultStyle?.fontColorHex ?: "#1C1B1F"
                         }
                         "pPr" -> {
                             insidePPr = true
@@ -796,10 +833,18 @@ class WordEngine(private val context: Context) {
                                     val styleVal = valAttr.lowercase()
                                     val styleDef = stylesMap[valAttr] ?: stylesMap[styleVal]
                                     if (styleDef != null) {
-                                        if (styleDef.isBold) pDefaultBold = true
-                                        if (styleDef.isItalic) pDefaultItalic = true
-                                        if (styleDef.fontSizeSp != null) pDefaultFontSize = styleDef.fontSizeSp
-                                        if (styleDef.fontColorHex != null) pDefaultColor = styleDef.fontColorHex
+                                        styleDef.isBold?.let { pDefaultBold = it }
+                                        styleDef.isItalic?.let { pDefaultItalic = it }
+                                        styleDef.isUnderline?.let { pDefaultUnderline = it }
+                                        styleDef.fontSizeSp?.let { pDefaultFontSize = it }
+                                        styleDef.fontColorHex?.let { pDefaultColor = it }
+                                        styleDef.alignment?.let { paraAlignment = it }
+                                        styleDef.spacingBeforeDp?.let { if (pSpacingBeforeDp == null) pSpacingBeforeDp = it }
+                                        styleDef.spacingAfterDp?.let { if (pSpacingAfterDp == null) pSpacingAfterDp = it }
+                                        if (styleDef.numId != null) {
+                                            styleNumId = styleDef.numId
+                                            styleIlvl = styleDef.ilvl
+                                        }
                                         if (styleVal.contains("heading") || styleVal.contains("title")) {
                                             isHeader = true
                                             headerLevel = when {
@@ -841,7 +886,19 @@ class WordEngine(private val context: Context) {
                         }
                         "numPr" -> {
                             if (insideParagraph) {
-                                bulletPrefix = "\u2022 "
+                                insideNumPr = true
+                                currentNumId = null
+                                currentIlvl = 0
+                            }
+                        }
+                        "numId" -> {
+                            if (insideNumPr) {
+                                currentNumId = getValAttr(parser)
+                            }
+                        }
+                        "ilvl" -> {
+                            if (insideNumPr) {
+                                currentIlvl = getValAttr(parser)?.toIntOrNull()?.coerceIn(0, 8) ?: 0
                             }
                         }
                         "r" -> {
@@ -854,7 +911,24 @@ class WordEngine(private val context: Context) {
                             highlightColorHex = null
                         }
                         "rStyle" -> {
-                            val valAttr = getValAttr(parser)?.lowercase() ?: ""
+                            val rawStyle = getValAttr(parser) ?: ""
+                            val valAttr = rawStyle.lowercase()
+                            val rStyleDef = stylesMap[rawStyle] ?: stylesMap[valAttr]
+                            if (rStyleDef != null) {
+                                if (insideRun) {
+                                    rStyleDef.isBold?.let { isBold = it }
+                                    rStyleDef.isItalic?.let { isItalic = it }
+                                    rStyleDef.isUnderline?.let { isUnderline = it }
+                                    rStyleDef.fontSizeSp?.let { fontSizeSp = it }
+                                    rStyleDef.fontColorHex?.let { fontColorHex = it }
+                                } else {
+                                    rStyleDef.isBold?.let { pDefaultBold = it }
+                                    rStyleDef.isItalic?.let { pDefaultItalic = it }
+                                    rStyleDef.isUnderline?.let { pDefaultUnderline = it }
+                                    rStyleDef.fontSizeSp?.let { pDefaultFontSize = it }
+                                    rStyleDef.fontColorHex?.let { pDefaultColor = it }
+                                }
+                            }
                             if (valAttr.contains("strong") || valAttr.contains("bold")) {
                                 if (insideRun) isBold = true else pDefaultBold = true
                             } else if (valAttr.contains("emphasis") || valAttr.contains("italic")) {
@@ -1042,7 +1116,25 @@ class WordEngine(private val context: Context) {
                 XmlPullParser.END_TAG -> {
                     val tag = parser.name?.substringAfterLast(':') ?: ""
                     when (tag) {
-                        "pPr" -> insidePPr = false
+                        "numPr" -> {
+                            if (insideNumPr) {
+                                insideNumPr = false
+                                val effectiveNumId = currentNumId ?: styleNumId
+                                if (!effectiveNumId.isNullOrBlank()) {
+                                    bulletPrefix = numberingResolver.nextLabel(effectiveNumId, currentIlvl) ?: "\u2022 "
+                                    paraIndentLevel = currentIlvl
+                                } else {
+                                    bulletPrefix = "\u2022 "
+                                }
+                            }
+                        }
+                        "pPr" -> {
+                            if (bulletPrefix == null && !styleNumId.isNullOrBlank()) {
+                                bulletPrefix = numberingResolver.nextLabel(styleNumId, styleIlvl) ?: "\u2022 "
+                                paraIndentLevel = styleIlvl
+                            }
+                            insidePPr = false
+                        }
                         "r" -> insideRun = false
                         "t" -> insideTextTag = false
                         "drawing", "pict" -> {
@@ -1095,6 +1187,7 @@ class WordEngine(private val context: Context) {
                                         isHeader = isHeader,
                                         headerLevel = headerLevel,
                                         bulletPrefix = bulletPrefix,
+                                        indentLevel = paraIndentLevel,
                                         hasPageBreakBefore = if (prevIsBreak) false else hasPageBreakBefore,
                                         spacingBeforeDp = pSpacingBeforeDp,
                                         spacingAfterDp = pSpacingAfterDp,
@@ -1117,7 +1210,9 @@ class WordEngine(private val context: Context) {
                                         backgroundColorHex = currentCellBgHex,
                                         textColorHex = currentCellColorHex,
                                         alignment = currentCellAlignment,
-                                        isBold = currentCellBold || isHeader
+                                        isBold = currentCellBold || isHeader,
+                                        colSpan = currentCellColSpan,
+                                        vMerge = currentCellVMerge
                                     )
                                 )
                                 insideTableCell = false
@@ -1180,7 +1275,9 @@ class WordEngine(private val context: Context) {
             hasUnrecognizedElements = false,
             sectPrXml = sectPrXml,
             originalXmlContent = docXmlContent,
-            originalRootDocumentTag = originalRootDocumentTag
+            originalRootDocumentTag = originalRootDocumentTag,
+            headerText = headerText,
+            footerText = footerText
         )
     }
 
@@ -1594,148 +1691,75 @@ class WordEngine(private val context: Context) {
             .replace("&amp;", "&")
     }
 
-    private fun loadViaPoi(tempFile: File, fileName: String, uri: Uri): WordDocument? {
-        val pkg = try {
-            OPCPackage.open(tempFile, PackageAccess.READ)
-        } catch (t: Throwable) {
-            return null
-        }
-
-        return try {
-            pkg.use { opcPackage ->
-                val document = XWPFDocument(opcPackage)
-                document.use { doc ->
-                    val bodyElements = mutableListOf<WordBodyElement>()
-                    var wordCount = 0
-                    var charCount = 0
-
-                    val elements: List<IBodyElement> = try {
-                        doc.bodyElements.ifEmpty { doc.paragraphs }
-                    } catch (t: Throwable) {
-                        doc.paragraphs
-                    }
-
-                    for (elem in elements) {
-                        when (elem) {
-                            is XWPFParagraph -> {
-                                val runs = mutableListOf<TextRun>()
-                                for (xwpfRun in elem.runs) {
-                                    val text = try {
-                                        val t = xwpfRun.text()
-                                        if (!t.isNullOrEmpty()) t else xwpfRun.getText(0)
-                                    } catch (t: Throwable) { null }
-                                    if (text.isNullOrEmpty()) continue
-
-                                    val isBold = xwpfRun.isBold
-                                    val isItalic = xwpfRun.isItalic
-                                    val isUnderline = xwpfRun.underline != org.apache.poi.xwpf.usermodel.UnderlinePatterns.NONE
-                                    val fontSize = xwpfRun.fontSize.takeIf { it > 0 }?.toFloat() ?: 16f
-                                    val colorHex = xwpfRun.color?.let { "#$it" } ?: "#1C1B1F"
-
-                                    runs.add(
-                                        TextRun(
-                                            text = text,
-                                            style = TextStyle(
-                                                isBold = isBold,
-                                                isItalic = isItalic,
-                                                isUnderline = isUnderline,
-                                                fontSizeSp = fontSize,
-                                                fontColorHex = colorHex
-                                            )
-                                        )
-                                    )
-                                    charCount += text.length
-                                    wordCount += text.split("\\s+".toRegex()).count { it.isNotBlank() }
-                                }
-
-                                val alignment = when (elem.alignment) {
-                                    ParagraphAlignment.CENTER -> TextAlignment.CENTER
-                                    ParagraphAlignment.RIGHT -> TextAlignment.RIGHT
-                                    ParagraphAlignment.BOTH -> TextAlignment.JUSTIFY
-                                    else -> TextAlignment.LEFT
-                                }
-
-                                val isHeader = elem.style?.startsWith("Heading", ignoreCase = true) == true
-                                val headerLevel = if (isHeader) {
-                                    elem.style?.filter { it.isDigit() }?.toIntOrNull() ?: 1
-                                } else 0
-
-                                bodyElements.add(
-                                    WordBodyElement.ParagraphElement(
-                                        Paragraph(
-                                            runs = runs.ifEmpty { listOf(TextRun("")) },
-                                            alignment = alignment,
-                                            isHeader = isHeader,
-                                            headerLevel = headerLevel,
-                                            bulletPrefix = if (elem.numFmt != null) "\u2022 " else null
-                                        )
-                                    )
-                                )
-                            }
-                            is XWPFTable -> {
-                                val rows = elem.rows.map { row ->
-                                    WordTableRow(
-                                        cells = row.tableCells.map { cell ->
-                                            WordTableCell(
-                                                text = cell.text ?: "",
-                                                isHeader = false
-                                            )
-                                        }
-                                    )
-                                }
-                                bodyElements.add(WordBodyElement.TableElement(WordTable(rows = rows)))
-                            }
-                        }
-                    }
-
-                    WordDocument(
-                        title = fileName,
-                        fileUri = uri.toString(),
-                        bodyElements = bodyElements.ifEmpty { listOf(WordBodyElement.ParagraphElement(Paragraph())) },
-                        wordCount = wordCount,
-                        characterCount = charCount,
-                        hasUnrecognizedElements = false
-                    )
-                }
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "POI load encountered exception: ${t.message}")
-            null
-        }
-    }
-
     private data class DocxStyleInfo(
-        val isBold: Boolean = false,
-        val isItalic: Boolean = false,
+        val basedOn: String? = null,
+        val isBold: Boolean? = null,
+        val isItalic: Boolean? = null,
+        val isUnderline: Boolean? = null,
         val fontSizeSp: Float? = null,
-        val fontColorHex: String? = null
+        val fontColorHex: String? = null,
+        val alignment: TextAlignment? = null,
+        val spacingBeforeDp: Float? = null,
+        val spacingAfterDp: Float? = null,
+        val numId: String? = null,
+        val ilvl: Int = 0
     )
 
     private fun parseDocxStyles(stylesXml: String, targetMap: MutableMap<String, DocxStyleInfo>) {
+        val rawMap = mutableMapOf<String, DocxStyleInfo>()
+        var docDefaults = DocxStyleInfo()
+
         try {
             val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
             val parser = factory.newPullParser()
             parser.setInput(StringReader(stylesXml))
             var eventType = parser.eventType
             var currentStyleId: String? = null
+            var inDocDefaults = false
             var inRPr = false
-            var isBold = false
-            var isItalic = false
+            var inPPr = false
+            var inNumPr = false
+            var basedOn: String? = null
+            var isBold: Boolean? = null
+            var isItalic: Boolean? = null
+            var isUnderline: Boolean? = null
             var fontSizeSp: Float? = null
             var fontColorHex: String? = null
+            var alignment: TextAlignment? = null
+            var spacingBeforeDp: Float? = null
+            var spacingAfterDp: Float? = null
+            var numId: String? = null
+            var ilvl = 0
+
+            fun resetCurrent() {
+                basedOn = null
+                isBold = null
+                isItalic = null
+                isUnderline = null
+                fontSizeSp = null
+                fontColorHex = null
+                alignment = null
+                spacingBeforeDp = null
+                spacingAfterDp = null
+                numId = null
+                ilvl = 0
+            }
 
             while (eventType != XmlPullParser.END_DOCUMENT) {
                 when (eventType) {
                     XmlPullParser.START_TAG -> {
                         val tag = parser.name?.substringAfterLast(':') ?: ""
                         when (tag) {
+                            "docDefaults" -> {
+                                inDocDefaults = true
+                                resetCurrent()
+                            }
                             "style" -> {
                                 currentStyleId = null
                                 inRPr = false
-                                isBold = false
-                                isItalic = false
-                                fontSizeSp = null
-                                fontColorHex = null
+                                inPPr = false
+                                inNumPr = false
+                                resetCurrent()
                                 for (i in 0 until parser.attributeCount) {
                                     val aName = parser.getAttributeName(i).substringAfterLast(':')
                                     if (aName.equals("styleId", ignoreCase = true)) {
@@ -1744,7 +1768,35 @@ class WordEngine(private val context: Context) {
                                     }
                                 }
                             }
+                            "basedOn" -> {
+                                if (currentStyleId != null) {
+                                    basedOn = getValAttr(parser)
+                                }
+                            }
                             "rPr" -> inRPr = true
+                            "pPr" -> inPPr = true
+                            "numPr" -> if (inPPr) inNumPr = true
+                            "numId" -> if (inNumPr) numId = getValAttr(parser)
+                            "ilvl" -> if (inNumPr) ilvl = getValAttr(parser)?.toIntOrNull()?.coerceIn(0, 8) ?: 0
+                            "jc" -> {
+                                if (inPPr) {
+                                    alignment = when (getValAttr(parser)?.lowercase()) {
+                                        "center" -> TextAlignment.CENTER
+                                        "right" -> TextAlignment.RIGHT
+                                        "both" -> TextAlignment.JUSTIFY
+                                        "left" -> TextAlignment.LEFT
+                                        else -> alignment
+                                    }
+                                }
+                            }
+                            "spacing" -> {
+                                if (inPPr) {
+                                    val b = parser.getAttributeValue(null, "before")?.toIntOrNull()
+                                    val a = parser.getAttributeValue(null, "after")?.toIntOrNull()
+                                    if (b != null) spacingBeforeDp = (b / 20f).coerceIn(0f, 48f)
+                                    if (a != null) spacingAfterDp = (a / 20f).coerceIn(0f, 48f)
+                                }
+                            }
                             "b", "bCs" -> {
                                 if (inRPr) {
                                     val v = getValAttr(parser)
@@ -1755,6 +1807,12 @@ class WordEngine(private val context: Context) {
                                 if (inRPr) {
                                     val v = getValAttr(parser)
                                     isItalic = v == null || v == "1" || v.equals("true", ignoreCase = true)
+                                }
+                            }
+                            "u" -> {
+                                if (inRPr) {
+                                    val v = getValAttr(parser)
+                                    isUnderline = v == null || !v.equals("none", ignoreCase = true)
                                 }
                             }
                             "sz", "szCs" -> {
@@ -1776,13 +1834,41 @@ class WordEngine(private val context: Context) {
                     XmlPullParser.END_TAG -> {
                         val tag = parser.name?.substringAfterLast(':') ?: ""
                         when (tag) {
+                            "numPr" -> inNumPr = false
                             "rPr" -> inRPr = false
+                            "pPr" -> inPPr = false
+                            "docDefaults" -> {
+                                docDefaults = DocxStyleInfo(
+                                    isBold = isBold,
+                                    isItalic = isItalic,
+                                    isUnderline = isUnderline,
+                                    fontSizeSp = fontSizeSp,
+                                    fontColorHex = fontColorHex,
+                                    alignment = alignment,
+                                    spacingBeforeDp = spacingBeforeDp,
+                                    spacingAfterDp = spacingAfterDp
+                                )
+                                targetMap["__docDefaults__"] = docDefaults
+                                inDocDefaults = false
+                            }
                             "style" -> {
                                 val sId = currentStyleId
                                 if (sId != null) {
-                                    val info = DocxStyleInfo(isBold, isItalic, fontSizeSp, fontColorHex)
-                                    targetMap[sId] = info
-                                    targetMap[sId.lowercase()] = info
+                                    val info = DocxStyleInfo(
+                                        basedOn = basedOn,
+                                        isBold = isBold,
+                                        isItalic = isItalic,
+                                        isUnderline = isUnderline,
+                                        fontSizeSp = fontSizeSp,
+                                        fontColorHex = fontColorHex,
+                                        alignment = alignment,
+                                        spacingBeforeDp = spacingBeforeDp,
+                                        spacingAfterDp = spacingAfterDp,
+                                        numId = numId,
+                                        ilvl = ilvl
+                                    )
+                                    rawMap[sId] = info
+                                    rawMap[sId.lowercase()] = info
                                 }
                                 currentStyleId = null
                             }
@@ -1791,9 +1877,308 @@ class WordEngine(private val context: Context) {
                 }
                 eventType = parser.next()
             }
+
+            // Resolve full w:basedOn inheritance chains (with cycle protection)
+            fun resolve(id: String, visited: MutableSet<String>): DocxStyleInfo? {
+                val raw = rawMap[id] ?: rawMap[id.lowercase()] ?: return null
+                val key = id.lowercase()
+                if (!visited.add(key)) return raw
+                val parent = raw.basedOn?.let { pId ->
+                    if (pId.lowercase() != key) resolve(pId, visited) else null
+                } ?: docDefaults
+                return DocxStyleInfo(
+                    basedOn = raw.basedOn,
+                    isBold = raw.isBold ?: parent.isBold,
+                    isItalic = raw.isItalic ?: parent.isItalic,
+                    isUnderline = raw.isUnderline ?: parent.isUnderline,
+                    fontSizeSp = raw.fontSizeSp ?: parent.fontSizeSp,
+                    fontColorHex = raw.fontColorHex ?: parent.fontColorHex,
+                    alignment = raw.alignment ?: parent.alignment,
+                    spacingBeforeDp = raw.spacingBeforeDp ?: parent.spacingBeforeDp,
+                    spacingAfterDp = raw.spacingAfterDp ?: parent.spacingAfterDp,
+                    numId = raw.numId ?: parent.numId,
+                    ilvl = if (raw.numId != null) raw.ilvl else parent.ilvl
+                )
+            }
+
+            rawMap.keys.forEach { sId ->
+                resolve(sId, mutableSetOf())?.let { resolved ->
+                    targetMap[sId] = resolved
+                    targetMap[sId.lowercase()] = resolved
+                }
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Exception parsing styles.xml", e)
         }
+    }
+
+    private data class NumberingLevelDef(
+        val numFmt: String = "bullet",
+        val lvlText: String = "\u2022",
+        val start: Int = 1
+    )
+
+    private class DocxNumberingResolver(
+        private val abstractLevels: Map<String, Map<Int, NumberingLevelDef>> = emptyMap(),
+        private val numToAbstract: Map<String, String> = emptyMap(),
+        private val numStartOverrides: Map<String, Map<Int, Int>> = emptyMap()
+    ) {
+        private val counters = mutableMapOf<String, MutableMap<Int, Int>>()
+
+        fun nextLabel(numId: String, ilvl: Int): String? {
+            val absId = numToAbstract[numId] ?: return null
+            val levels = abstractLevels[absId] ?: return null
+            val levelDef = levels[ilvl] ?: NumberingLevelDef()
+            val numCounters = counters.getOrPut(numId) { mutableMapOf() }
+
+            // Reset deeper sub-levels whenever an outer level advances
+            numCounters.keys.filter { it > ilvl }.forEach { numCounters.remove(it) }
+
+            val startVal = numStartOverrides[numId]?.get(ilvl) ?: levelDef.start
+            val nextVal = (numCounters[ilvl]?.plus(1)) ?: startVal
+            numCounters[ilvl] = nextVal
+
+            if (levelDef.numFmt.equals("bullet", ignoreCase = true) ||
+                levelDef.numFmt.equals("none", ignoreCase = true)
+            ) {
+                return if (ilvl % 2 == 1) "\u25E6 " else "\u2022 "
+            }
+
+            val formattedCurrent = formatNumber(nextVal, levelDef.numFmt)
+            var template = levelDef.lvlText
+            if (template.isBlank() || !template.contains("%")) {
+                return "$formattedCurrent. "
+            }
+            for (lvlIdx in 0..8) {
+                val placeholder = "%${lvlIdx + 1}"
+                if (template.contains(placeholder)) {
+                    val v = if (lvlIdx == ilvl) nextVal else (numCounters[lvlIdx] ?: (levels[lvlIdx]?.start ?: 1))
+                    val fmt = levels[lvlIdx]?.numFmt ?: levelDef.numFmt
+                    template = template.replace(placeholder, formatNumber(v, fmt))
+                }
+            }
+            return "${template.trim()} "
+        }
+
+        private fun formatNumber(n: Int, numFmt: String): String {
+            val value = n.coerceAtLeast(1)
+            return when (numFmt.lowercase()) {
+                "lowerletter" -> toAlpha(value, lowercase = true)
+                "upperletter" -> toAlpha(value, lowercase = false)
+                "lowerroman" -> toRoman(value).lowercase()
+                "upperroman" -> toRoman(value)
+                else -> value.toString()
+            }
+        }
+
+        private fun toAlpha(n: Int, lowercase: Boolean): String {
+            var num = n
+            val sb = StringBuilder()
+            while (num > 0) {
+                num--
+                val base = if (lowercase) 'a' else 'A'
+                sb.insert(0, (base.code + (num % 26)).toChar())
+                num /= 26
+            }
+            return sb.toString()
+        }
+
+        private fun toRoman(n: Int): String {
+            val values = intArrayOf(1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1)
+            val symbols = arrayOf("M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I")
+            var rem = n.coerceIn(1, 3999)
+            val sb = StringBuilder()
+            for (i in values.indices) {
+                while (rem >= values[i]) {
+                    sb.append(symbols[i])
+                    rem -= values[i]
+                }
+            }
+            return sb.toString()
+        }
+    }
+
+    private fun parseDocxNumbering(numberingXml: String): DocxNumberingResolver {
+        val abstractLevels = mutableMapOf<String, MutableMap<Int, NumberingLevelDef>>()
+        val numToAbstract = mutableMapOf<String, String>()
+        val startOverrides = mutableMapOf<String, MutableMap<Int, Int>>()
+
+        try {
+            val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
+            val parser = factory.newPullParser()
+            parser.setInput(StringReader(numberingXml))
+            var eventType = parser.eventType
+
+            var currentAbstractId: String? = null
+            var currentNumId: String? = null
+            var currentIlvl = 0
+            var curFmt = "bullet"
+            var curLvlText = "\u2022"
+            var curStart = 1
+            var overrideIlvl = -1
+
+            while (eventType != XmlPullParser.END_DOCUMENT) {
+                when (eventType) {
+                    XmlPullParser.START_TAG -> {
+                        val tag = parser.name?.substringAfterLast(':') ?: ""
+                        when (tag) {
+                            "abstractNum" -> {
+                                currentAbstractId = getAttrIgnoreNs(parser, "abstractNumId")
+                                if (currentAbstractId != null) {
+                                    abstractLevels.putIfAbsent(currentAbstractId, mutableMapOf())
+                                }
+                            }
+                            "lvl" -> {
+                                if (currentAbstractId != null) {
+                                    currentIlvl = getAttrIgnoreNs(parser, "ilvl")?.toIntOrNull()?.coerceIn(0, 8) ?: 0
+                                    curFmt = "bullet"
+                                    curLvlText = "\u2022"
+                                    curStart = 1
+                                }
+                            }
+                            "numFmt" -> if (currentAbstractId != null) curFmt = getValAttr(parser) ?: "bullet"
+                            "lvlText" -> if (currentAbstractId != null) curLvlText = getValAttr(parser) ?: "\u2022"
+                            "start" -> if (currentAbstractId != null) curStart = getValAttr(parser)?.toIntOrNull() ?: 1
+                            "num" -> currentNumId = getAttrIgnoreNs(parser, "numId")
+                            "abstractNumId" -> {
+                                val absVal = getValAttr(parser)
+                                val nId = currentNumId
+                                if (nId != null && !absVal.isNullOrBlank()) {
+                                    numToAbstract[nId] = absVal
+                                }
+                            }
+                            "lvlOverride" -> {
+                                if (currentNumId != null) {
+                                    overrideIlvl = getAttrIgnoreNs(parser, "ilvl")?.toIntOrNull() ?: -1
+                                }
+                            }
+                            "startOverride" -> {
+                                val nId = currentNumId
+                                val sVal = getValAttr(parser)?.toIntOrNull()
+                                if (nId != null && overrideIlvl >= 0 && sVal != null) {
+                                    startOverrides.getOrPut(nId) { mutableMapOf() }[overrideIlvl] = sVal
+                                }
+                            }
+                        }
+                    }
+                    XmlPullParser.END_TAG -> {
+                        val tag = parser.name?.substringAfterLast(':') ?: ""
+                        when (tag) {
+                            "lvl" -> {
+                                val absId = currentAbstractId
+                                if (absId != null) {
+                                    abstractLevels[absId]?.set(
+                                        currentIlvl,
+                                        NumberingLevelDef(curFmt, curLvlText, curStart)
+                                    )
+                                }
+                            }
+                            "abstractNum" -> currentAbstractId = null
+                            "lvlOverride" -> overrideIlvl = -1
+                            "num" -> currentNumId = null
+                        }
+                    }
+                }
+                eventType = parser.next()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Exception parsing numbering.xml", e)
+        }
+        return DocxNumberingResolver(abstractLevels, numToAbstract, startOverrides)
+    }
+
+    private fun extractHeadersAndFooters(
+        zipFile: ZipFile,
+        sectPrXml: String?,
+        allDocRelsMap: Map<String, Pair<String, String>>
+    ): Pair<String?, String?> {
+        fun resolvePartTarget(refTag: String): String? {
+            if (!sectPrXml.isNullOrBlank()) {
+                val pattern = java.util.regex.Pattern.compile("""<w:$refTag\b([^>]*)/?>""")
+                val m = pattern.matcher(sectPrXml)
+                var defaultId: String? = null
+                var fallbackId: String? = null
+                while (m.find()) {
+                    val attrs = m.group(1) ?: ""
+                    val typeM = java.util.regex.Pattern.compile("""w:type="([^"]+)"""").matcher(attrs)
+                    val idM = java.util.regex.Pattern.compile("""r:id="([^"]+)"""").matcher(attrs)
+                    val rId = if (idM.find()) idM.group(1) else null
+                    val type = if (typeM.find()) typeM.group(1) else "default"
+                    if (!rId.isNullOrBlank()) {
+                        if (type.equals("default", ignoreCase = true)) defaultId = rId
+                        else if (fallbackId == null) fallbackId = rId
+                    }
+                }
+                val chosenId = defaultId ?: fallbackId
+                val relTarget = chosenId?.let { allDocRelsMap[it]?.second }
+                if (!relTarget.isNullOrBlank()) return relTarget
+            }
+            val relKeyword = if (refTag.startsWith("header")) "header" else "footer"
+            return allDocRelsMap.values.firstOrNull { (type, target) ->
+                type.contains("/$relKeyword", ignoreCase = true) || target.contains("/$relKeyword", ignoreCase = true)
+            }?.second
+        }
+
+        fun readCleanText(targetPath: String?): String? {
+            if (targetPath.isNullOrBlank()) return null
+            val entry = zipFile.getEntry(targetPath)
+                ?: zipFile.entries().asSequence().firstOrNull {
+                    it.name.replace('\\', '/').trimStart('/').equals(targetPath, ignoreCase = true)
+                } ?: return null
+            return try {
+                val xml = zipFile.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val lines = mutableListOf<String>()
+                val sb = StringBuilder()
+                val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
+                val parser = factory.newPullParser()
+                parser.setInput(StringReader(xml))
+                var ev = parser.eventType
+                var inText = false
+                var inInstrText = false
+                while (ev != XmlPullParser.END_DOCUMENT) {
+                    when (ev) {
+                        XmlPullParser.START_TAG -> {
+                            when (parser.name?.substringAfterLast(':')) {
+                                "t" -> inText = true
+                                "instrText" -> inInstrText = true
+                                "tab" -> sb.append("  ")
+                            }
+                        }
+                        XmlPullParser.TEXT -> {
+                            if (inText && !inInstrText) sb.append(parser.text ?: "")
+                        }
+                        XmlPullParser.END_TAG -> {
+                            when (parser.name?.substringAfterLast(':')) {
+                                "t" -> inText = false
+                                "instrText" -> inInstrText = false
+                                "p" -> {
+                                    val line = sb.toString().trim()
+                                    if (line.isNotEmpty()) lines.add(line)
+                                    sb.clear()
+                                }
+                            }
+                        }
+                    }
+                    ev = parser.next()
+                }
+                lines.joinToString(" • ").takeIf { it.isNotBlank() }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        val hText = readCleanText(resolvePartTarget("headerReference"))
+        val fText = readCleanText(resolvePartTarget("footerReference"))
+        return hText to fText
+    }
+
+    private fun getAttrIgnoreNs(parser: XmlPullParser, localName: String): String? {
+        for (i in 0 until parser.attributeCount) {
+            if (parser.getAttributeName(i).substringAfterLast(':').equals(localName, ignoreCase = true)) {
+                return parser.getAttributeValue(i)
+            }
+        }
+        return null
     }
 
     private fun getValAttr(parser: XmlPullParser): String? {
@@ -1995,7 +2380,9 @@ class WordEngine(private val context: Context) {
                         // NON-DESTRUCTIVE DELTA PRESERVATION: byte-for-byte exact original XML!
                         sb.append(table.rawXml)
                     } else {
-                        val numCols = table.rows.maxOfOrNull { it.cells.size }?.coerceAtLeast(1) ?: 1
+                        val numCols = table.rows.maxOfOrNull { row ->
+                            row.cells.sumOf { it.colSpan.coerceAtLeast(1) }
+                        }?.coerceAtLeast(1) ?: 1
                         val colWidthDxa = (9000 / numCols).coerceAtLeast(720)
 
                         sb.append("<w:tbl>")
@@ -2017,9 +2404,18 @@ class WordEngine(private val context: Context) {
                                 sb.append("<w:trPr><w:tblHeader/></w:trPr>")
                             }
                             for (cell in row.cells) {
+                                val spanW = colWidthDxa * cell.colSpan.coerceAtLeast(1)
                                 sb.append("<w:tc>")
                                 sb.append("<w:tcPr>")
-                                sb.append("""<w:tcW w:w="$colWidthDxa" w:type="dxa"/>""")
+                                sb.append("""<w:tcW w:w="$spanW" w:type="dxa"/>""")
+                                if (cell.colSpan > 1) {
+                                    sb.append("""<w:gridSpan w:val="${cell.colSpan}"/>""")
+                                }
+                                when (cell.vMerge) {
+                                    VerticalMergeState.RESTART -> sb.append("""<w:vMerge w:val="restart"/>""")
+                                    VerticalMergeState.CONTINUE -> sb.append("""<w:vMerge/>""")
+                                    VerticalMergeState.NONE -> Unit
+                                }
                                 if (cell.backgroundColorHex != null) {
                                     val fillHex = cell.backgroundColorHex.removePrefix("#")
                                     sb.append("""<w:shd w:val="clear" w:color="auto" w:fill="$fillHex"/>""")

@@ -89,11 +89,9 @@ dependencies {
   implementation(libs.coil.compose)
 
   implementation(libs.poi)
-  implementation(libs.poi.ooxml)
   implementation(libs.poi.scratchpad)
-  implementation(libs.stax.api)
-  implementation(libs.aalto.xml)
   implementation(libs.pdfbox.android)
+  implementation(libs.pdfium.android)
   implementation(libs.opencsv)
 
   implementation(libs.kotlinx.coroutines.android)

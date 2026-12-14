@@ -46,13 +46,21 @@ data class TextRun(
     val rawXml: String? = null
 )
 
+enum class VerticalMergeState {
+    NONE,
+    RESTART,
+    CONTINUE
+}
+
 data class WordTableCell(
     val text: String,
     val isHeader: Boolean = false,
     val backgroundColorHex: String? = null,
     val textColorHex: String? = null,
     val alignment: TextAlignment = TextAlignment.LEFT,
-    val isBold: Boolean = false
+    val isBold: Boolean = false,
+    val colSpan: Int = 1,
+    val vMerge: VerticalMergeState = VerticalMergeState.NONE
 )
 
 data class WordTableRow(
@@ -103,6 +111,7 @@ data class Paragraph(
     val isHeader: Boolean = false,
     val headerLevel: Int = 0,
     val bulletPrefix: String? = null,
+    val indentLevel: Int = 0,
     val hasPageBreakBefore: Boolean = false,
     val spacingBeforeDp: Float? = null,
     val spacingAfterDp: Float? = null,
@@ -125,7 +134,9 @@ data class WordDocument(
     val hasUnrecognizedElements: Boolean = false,
     val sectPrXml: String? = null,
     val originalXmlContent: String? = null,
-    val originalRootDocumentTag: String? = null
+    val originalRootDocumentTag: String? = null,
+    val headerText: String? = null,
+    val footerText: String? = null
 ) {
     /** Computed view — always in sync with bodyElements. */
     val paragraphs: List<Paragraph>

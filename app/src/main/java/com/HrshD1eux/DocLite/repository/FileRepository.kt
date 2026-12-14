@@ -25,8 +25,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
-import org.apache.poi.xssf.usermodel.XSSFWorkbook
-import org.apache.poi.xslf.usermodel.XMLSlideShow
+import com.HrshD1eux.DocLite.office.excel.ExcelEngine
+import com.HrshD1eux.DocLite.office.powerpoint.PowerPointEngine
 import android.graphics.pdf.PdfDocument
 import android.graphics.Paint
 import android.graphics.Color
@@ -367,36 +367,10 @@ class FileRepository(
                     createCleanInitialDocx(file, name)
                 }
                 DocumentFormat.EXCEL -> {
-                    val wb = XSSFWorkbook()
-                    val sheet = wb.createSheet("Sheet1")
-                    val headerRow = sheet.createRow(0)
-                    listOf("Item", "Quantity", "Price", "Total").forEachIndexed { idx, title ->
-                        headerRow.createCell(idx).setCellValue(title)
-                    }
-                    val r1 = sheet.createRow(1)
-                    r1.createCell(0).setCellValue("Product A")
-                    r1.createCell(1).setCellValue(10.0)
-                    r1.createCell(2).setCellValue(15.0)
-                    r1.createCell(3).cellFormula = "B2*C2"
-
-                    val r2 = sheet.createRow(2)
-                    r2.createCell(0).setCellValue("Product B")
-                    r2.createCell(1).setCellValue(5.0)
-                    r2.createCell(2).setCellValue(25.0)
-                    r2.createCell(3).cellFormula = "B3*C3"
-
-                    file.outputStream().use { wb.write(it) }
-                    wb.close()
+                    ExcelEngine.writeInitialXlsx(file)
                 }
                 DocumentFormat.POWERPOINT -> {
-                    val ppt = XMLSlideShow()
-                    val slide = ppt.createSlide()
-                    val titleBox = slide.createTextBox()
-                    titleBox.text = name
-                    val bodyBox = slide.createTextBox()
-                    bodyBox.text = "Welcome to your new DocLite presentation deck."
-                    file.outputStream().use { ppt.write(it) }
-                    ppt.close()
+                    PowerPointEngine.writeInitialPptx(file, name)
                 }
                 DocumentFormat.PDF -> {
                     val pdfDoc = PdfDocument()
