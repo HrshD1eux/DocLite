@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -226,6 +227,7 @@ fun PowerPointEditorScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
+                        .imePadding()
                 ) {
                     if (uiState.document.hasUnrecognizedElements) {
                         Surface(
@@ -323,12 +325,12 @@ fun PowerPointEditorScreen(
                         }
                     }
 
-                    // Main Slide Presentation Canvas (16:9 aspect card)
+                    // Main Slide Presentation Canvas (Responsive height + smooth vertical scrolling for editing)
                     Card(
                         modifier = Modifier
+                            .weight(1f)
                             .fillMaxWidth()
-                            .padding(16.dp)
-                            .aspectRatio(16f / 10f),
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
                         shape = RoundedCornerShape(12.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)

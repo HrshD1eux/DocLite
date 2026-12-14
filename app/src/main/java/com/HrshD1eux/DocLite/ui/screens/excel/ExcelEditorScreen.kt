@@ -3,9 +3,11 @@ package com.HrshD1eux.DocLite.ui.screens.excel
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,25 +18,28 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -265,11 +270,11 @@ fun ExcelEditorScreen(
 
                 val colScrollState = rememberScrollState()
                 
-                // State for resizing columns and rows, and for zooming
+                // State for resizing columns and rows, and for clean grid zoom + formula focus
                 val colWidths = remember { mutableStateMapOf<Int, Dp>() }
                 val rowHeights = remember { mutableStateMapOf<Int, Dp>() }
-                var scale by remember { mutableStateOf(1f) }
-                var offset by remember { mutableStateOf(Offset.Zero) }
+                var scale by remember { mutableFloatStateOf(1f) }
+                val formulaFocusRequester = remember { FocusRequester() }
                 var showRenameDialog by remember { mutableStateOf(false) }
                 var targetSheetForRename by remember { mutableStateOf(0) }
                 var renameSheetInput by remember { mutableStateOf("") }
@@ -278,6 +283,7 @@ fun ExcelEditorScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
+                        .imePadding()
                 ) {
                     if (uiState.document.hasUnrecognizedElements) {
                         Surface(
@@ -345,6 +351,7 @@ fun ExcelEditorScreen(
                                     ),
                                     modifier = Modifier
                                         .weight(1f)
+                                        .focusRequester(formulaFocusRequester)
                                         .testTag("excel_formula_input")
                                 )
                             }
@@ -387,10 +394,18 @@ fun ExcelEditorScreen(
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            IconButton(onClick = { scale = (scale * 1.2f).coerceIn(0.5f, 3f) }) {
+                            IconButton(onClick = { scale = (scale * 1.15f).coerceIn(0.65f, 2.2f) }) {
                                 Icon(Icons.Default.ZoomIn, contentDescription = "Zoom In", tint = MaterialTheme.colorScheme.primary)
                             }
-                            IconButton(onClick = { scale = (scale / 1.2f).coerceIn(0.5f, 3f) }) {
+                            Text(
+                                text = "${(scale * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clickable { scale = 1f }
+                                    .padding(horizontal = 4.dp)
+                            )
+                            IconButton(onClick = { scale = (scale / 1.15f).coerceIn(0.65f, 2.2f) }) {
                                 Icon(Icons.Default.ZoomOut, contentDescription = "Zoom Out", tint = MaterialTheme.colorScheme.primary)
                             }
                             IconButton(onClick = { viewModel.insertRow() }) {
@@ -408,24 +423,27 @@ fun ExcelEditorScreen(
                         }
                     }
 
-                    // Grid View Sheet Canvas
-                    val transformableState = rememberTransformableState { zoomChange, panChange, _ ->
-                        scale = (scale * zoomChange).coerceIn(0.5f, 3f)
-                        offset += panChange
-                    }
-
+                    // Grid View Sheet Canvas (zooms true cell dimensions so 2D scroll & headers stay crisp and bounded)
                     Card(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
                             .padding(8.dp)
-                            .transformable(state = transformableState)
-                            .graphicsLayer(
-                                scaleX = scale,
-                                scaleY = scale,
-                                translationX = offset.x,
-                                translationY = offset.y
-                            ),
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    do {
+                                        val event = awaitPointerEvent()
+                                        if (event.changes.size > 1) {
+                                            val zoomChange = event.calculateZoom()
+                                            if (zoomChange != 1f) {
+                                                scale = (scale * zoomChange).coerceIn(0.65f, 2.2f)
+                                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                            }
+                                        }
+                                    } while (event.changes.any { it.pressed })
+                                }
+                            },
                         shape = RoundedCornerShape(8.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
@@ -433,10 +451,13 @@ fun ExcelEditorScreen(
                         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                             val density = androidx.compose.ui.platform.LocalDensity.current
                             val viewportWidthDp = maxWidth
+                            val rowHeaderWidth = (44f * scale).dp
+                            val colHeaderHeight = (32f * scale).dp
+                            val resizeHandleWidth = 10.dp
 
-                            val colWidthList = remember(activeSheet.colCount, colWidths.size) {
+                            val colWidthList = remember(activeSheet.colCount, colWidths.size, scale) {
                                 (0 until activeSheet.colCount).map { c ->
-                                    (colWidths[c] ?: 100.dp) + 10.dp
+                                    ((colWidths[c] ?: 100.dp) * scale) + resizeHandleWidth
                                 }
                             }
 
@@ -469,21 +490,21 @@ fun ExcelEditorScreen(
                                     .fillMaxSize()
                                     .horizontalScroll(colScrollState)
                             ) {
+                                @OptIn(ExperimentalFoundationApi::class)
                                 LazyColumn(
                                     modifier = Modifier.fillMaxSize()
                                 ) {
-                                    // Column Headers Row (A, B, C...)
-                                    item {
+                                    // Sticky Column Headers Row (A, B, C...)
+                                    stickyHeader {
                                         Row(
                                             modifier = Modifier
                                                 .background(MaterialTheme.colorScheme.primaryContainer)
                                                 .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
                                         ) {
-                                            // Top-Left Empty Corner Cell
                                             Box(
                                                 modifier = Modifier
-                                                    .width(44.dp)
-                                                    .height(32.dp)
+                                                    .width(rowHeaderWidth)
+                                                    .height(colHeaderHeight)
                                                     .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                                                 contentAlignment = Alignment.Center
                                             ) {
@@ -495,35 +516,38 @@ fun ExcelEditorScreen(
                                             }
 
                                             for (c in safeStartCol..safeEndCol) {
-                                                val currentWidth = colWidths[c] ?: 100.dp
+                                                val baseColWidth = colWidths[c] ?: 100.dp
+                                                val scaledColWidth = baseColWidth * scale
                                                 Row(
                                                     modifier = Modifier
-                                                        .height(32.dp)
+                                                        .height(colHeaderHeight)
                                                         .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
                                                 ) {
                                                     Box(
                                                         modifier = Modifier
-                                                            .width(currentWidth)
-                                                            .height(32.dp),
+                                                            .width(scaledColWidth)
+                                                            .height(colHeaderHeight),
                                                         contentAlignment = Alignment.Center
                                                     ) {
                                                         Text(
                                                             text = Sheet.colIndexToName(c),
-                                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                                fontWeight = FontWeight.Bold,
+                                                                fontSize = (12f * scale).coerceIn(9f, 20f).sp
+                                                            ),
                                                             color = MaterialTheme.colorScheme.onPrimaryContainer
                                                         )
                                                     }
-                                                    // Draggable handle for column resizing
                                                     Box(
                                                         modifier = Modifier
-                                                            .width(10.dp)
-                                                            .height(32.dp)
+                                                            .width(resizeHandleWidth)
+                                                            .height(colHeaderHeight)
                                                             .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                                                            .pointerInput(c) {
+                                                            .pointerInput(c, scale) {
                                                                 detectDragGestures { change, dragAmount ->
                                                                     change.consume()
-                                                                    val newWidth = (currentWidth + dragAmount.x.dp).coerceAtLeast(40.dp)
-                                                                    colWidths[c] = newWidth
+                                                                    val deltaDp = (dragAmount.x / density.density / scale).dp
+                                                                    colWidths[c] = (baseColWidth + deltaDp).coerceAtLeast(40.dp)
                                                                 }
                                                             }
                                                     )
@@ -541,37 +565,39 @@ fun ExcelEditorScreen(
                                         Row(
                                             modifier = Modifier.fillMaxWidth()
                                         ) {
-                                            // Row Index Header
-                                            val currentHeight = rowHeights[r] ?: 38.dp
+                                            val baseHeight = rowHeights[r] ?: 38.dp
+                                            val currentHeight = baseHeight * scale
                                             Column(
                                                 modifier = Modifier
-                                                    .width(44.dp)
+                                                    .width(rowHeaderWidth)
                                                     .background(MaterialTheme.colorScheme.surfaceVariant)
                                                     .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
                                             ) {
                                                 Box(
                                                     modifier = Modifier
-                                                        .width(44.dp)
+                                                        .width(rowHeaderWidth)
                                                         .height(currentHeight),
                                                     contentAlignment = Alignment.Center
                                                 ) {
                                                     Text(
                                                         text = "${r + 1}",
-                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = (11f * scale).coerceIn(8f, 18f).sp
+                                                        ),
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                                     )
                                                 }
-                                                // Draggable handle for row resizing
                                                 Box(
                                                     modifier = Modifier
-                                                        .width(44.dp)
+                                                        .width(rowHeaderWidth)
                                                         .height(6.dp)
                                                         .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                                                        .pointerInput(r) {
+                                                        .pointerInput(r, scale) {
                                                             detectDragGestures { change, dragAmount ->
                                                                 change.consume()
-                                                                val newHeight = (currentHeight + dragAmount.y.dp).coerceAtLeast(24.dp)
-                                                                rowHeights[r] = newHeight
+                                                                val deltaDp = (dragAmount.y / density.density / scale).dp
+                                                                rowHeights[r] = (baseHeight + deltaDp).coerceAtLeast(24.dp)
                                                             }
                                                         }
                                                 )
@@ -584,8 +610,9 @@ fun ExcelEditorScreen(
                                             for (c in safeStartCol..safeEndCol) {
                                                 val isSelected = r == uiState.selectedRow && c == uiState.selectedCol
                                                 val cell = activeSheet.getCell(r, c)
-                                                val currentWidth = (colWidths[c] ?: 100.dp) + 10.dp
+                                                val currentWidth = ((colWidths[c] ?: 100.dp) * scale) + resizeHandleWidth
 
+                                                @OptIn(ExperimentalFoundationApi::class)
                                                 Box(
                                                     modifier = Modifier
                                                         .width(currentWidth)
@@ -598,7 +625,19 @@ fun ExcelEditorScreen(
                                                             width = if (isSelected) 2.dp else 0.5.dp,
                                                             color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
                                                         )
-                                                        .clickable { viewModel.selectCell(r, c) }
+                                                        .combinedClickable(
+                                                            onClick = {
+                                                                if (isSelected) {
+                                                                    formulaFocusRequester.requestFocus()
+                                                                } else {
+                                                                    viewModel.selectCell(r, c)
+                                                                }
+                                                            },
+                                                            onDoubleClick = {
+                                                                viewModel.selectCell(r, c)
+                                                                formulaFocusRequester.requestFocus()
+                                                            }
+                                                        )
                                                         .padding(horizontal = 6.dp),
                                                     contentAlignment = Alignment.CenterStart
                                                 ) {
@@ -606,7 +645,7 @@ fun ExcelEditorScreen(
                                                         text = cell.displayValue,
                                                         style = MaterialTheme.typography.bodyMedium.copy(
                                                             fontWeight = if (cell.format.isBold) FontWeight.Bold else FontWeight.Normal,
-                                                            fontSize = 13.sp
+                                                            fontSize = (13f * scale).coerceIn(9f, 24f).sp
                                                         ),
                                                         color = cell.format.getTextColor(),
                                                         maxLines = 1,

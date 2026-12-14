@@ -16,15 +16,20 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.text.TextLayoutResult
 import kotlin.math.abs
 
 import androidx.compose.foundation.horizontalScroll
@@ -38,6 +43,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
@@ -613,6 +619,7 @@ fun WordEditorScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
+                        .imePadding()
                         .background(MaterialTheme.colorScheme.surfaceContainerLowest)
                 ) {
                     // Paginated Document Canvas Pages
@@ -777,10 +784,13 @@ fun WordEditorScreen(
                                             zoomScale = 1f
                                             panOffset = Offset.Zero
                                         } else {
-                                            zoomScale = 1.6f
-                                            val centerX = size.width / 2f
-                                            val targetX = (centerX - tapOffset.x) * 0.8f
-                                            panOffset = Offset(targetX, 0f)
+                                            val newScale = 2.0f
+                                            val maxX = (newScale - 1f) * size.width / 2f
+                                            val maxY = (newScale - 1f) * size.height / 2f
+                                            val targetX = ((size.width / 2f - tapOffset.x) * (newScale - 1f)).coerceIn(-maxX, maxX)
+                                            val targetY = ((size.height / 2f - tapOffset.y) * (newScale - 1f)).coerceIn(-maxY, maxY)
+                                            zoomScale = newScale
+                                            panOffset = Offset(targetX, targetY)
                                         }
                                     }
                                 )
@@ -792,22 +802,29 @@ fun WordEditorScreen(
                                         val event = awaitPointerEvent()
                                         val touchCount = event.changes.size
 
-                                        // Two-finger gesture: pinch zoom and two-finger pan
+                                        // Two-finger gesture: focal-point pinch zoom and two-finger 2D pan
                                         if (touchCount > 1) {
                                             val zoomChange = event.calculateZoom()
                                             val panChange = event.calculatePan()
+                                            val centroid = event.calculateCentroid(useCurrent = false)
 
                                             if (zoomChange != 1f || panChange != Offset.Zero) {
-                                                // Allow pinch out up to 3.5x and pinch inside down to 0.45x
-                                                val newScale = (zoomScale * zoomChange).coerceIn(0.45f, 3.5f)
+                                                // Allow pinch out up to 4.0x and pinch inside down to 0.45x
+                                                val oldScale = zoomScale
+                                                val newScale = (oldScale * zoomChange).coerceIn(0.45f, 4.0f)
+                                                val zoomRatio = if (oldScale > 0f) newScale / oldScale else 1f
                                                 val maxX = ((newScale - 1f).coerceAtLeast(0f)) * size.width / 2f
                                                 val maxY = ((newScale - 1f).coerceAtLeast(0f)) * size.height / 2f
                                                 panOffset = if (newScale <= 1.02f) {
                                                     Offset.Zero
                                                 } else {
+                                                    val center = Offset(size.width / 2f, size.height / 2f)
+                                                    val focalShift = if (centroid != Offset.Unspecified) {
+                                                        (centroid - center) * (1f - zoomRatio)
+                                                    } else Offset.Zero
                                                     Offset(
-                                                        (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
-                                                        (panOffset.y + panChange.y).coerceIn(-maxY, maxY)
+                                                        (panOffset.x * zoomRatio + focalShift.x + panChange.x).coerceIn(-maxX, maxX),
+                                                        (panOffset.y * zoomRatio + focalShift.y + panChange.y).coerceIn(-maxY, maxY)
                                                     )
                                                 }
                                                 zoomScale = newScale
@@ -817,16 +834,30 @@ fun WordEditorScreen(
                                                 }
                                             }
                                         } else if (zoomScale > 1.05f && touchCount == 1) {
-                                            // Single finger pan when zoomed in: allow horizontal pan for wide view
+                                            // Full 2D single-finger pan when zoomed in (X + top/bottom Y before handing vertical overflow to LazyColumn)
                                             val panChange = event.calculatePan()
-                                            if (abs(panChange.x) > abs(panChange.y) * 1.2f && panChange.x != 0f) {
+                                            if (panChange != Offset.Zero) {
                                                 val maxX = (zoomScale - 1f) * size.width / 2f
-                                                panOffset = Offset(
-                                                    (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
-                                                    panOffset.y
-                                                )
-                                                event.changes.forEach {
-                                                    if (it.positionChanged()) it.consume()
+                                                val maxY = (zoomScale - 1f) * size.height / 2f
+                                                val canPanX = (panChange.x > 0f && panOffset.x < maxX - 0.5f) ||
+                                                    (panChange.x < 0f && panOffset.x > -maxX + 0.5f)
+                                                val canPanY = (panChange.y > 0f && panOffset.y < maxY - 0.5f) ||
+                                                    (panChange.y < 0f && panOffset.y > -maxY + 0.5f)
+                                                val horizontalDominant = abs(panChange.x) > abs(panChange.y) * 1.15f
+
+                                                if (canPanY || (horizontalDominant && canPanX)) {
+                                                    panOffset = Offset(
+                                                        x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                                        y = if (canPanY) (panOffset.y + panChange.y).coerceIn(-maxY, maxY) else panOffset.y
+                                                    )
+                                                    event.changes.forEach {
+                                                        if (it.positionChanged()) it.consume()
+                                                    }
+                                                } else if (canPanX) {
+                                                    panOffset = Offset(
+                                                        x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                                        y = panOffset.y
+                                                    )
                                                 }
                                             }
                                         }
@@ -1495,6 +1526,7 @@ private class StyledParagraphBlockVisualTransformation(
  * Eliminates isolated text boxes so typing, selection handles, Enter/Backspace merging,
  * and Select All behave naturally like a real document.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ContinuousParagraphBlockEditor(
     items: List<IndexedDocElement>,
@@ -1539,6 +1571,24 @@ private fun ContinuousParagraphBlockEditor(
     }
 
     val firstParaIdx = items.first().paragraphIndex
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+
+    LaunchedEffect(textFieldValue.selection, isFocusedBlock, textLayoutResult) {
+        if (isFocusedBlock) {
+            val layout = textLayoutResult
+            if (layout != null && layout.layoutInput.text.isNotEmpty()) {
+                val offset = textFieldValue.selection.end.coerceIn(0, layout.layoutInput.text.length)
+                val rect = try {
+                    val raw = layout.getCursorRect(offset)
+                    raw.copy(top = (raw.top - 40f).coerceAtLeast(0f), bottom = raw.bottom + 80f)
+                } catch (_: Exception) {
+                    null
+                }
+                bringIntoViewRequester.bringIntoView(rect)
+            }
+        }
+    }
 
     BasicTextField(
         value = textFieldValue,
@@ -1554,8 +1604,10 @@ private fun ContinuousParagraphBlockEditor(
             }
         },
         visualTransformation = visualTransformation,
+        onTextLayout = { textLayoutResult = it },
         modifier = Modifier
             .fillMaxWidth()
+            .bringIntoViewRequester(bringIntoViewRequester)
             .testTag("word_p_input_$firstParaIdx")
             .onFocusChanged { focusState ->
                 isFocusedBlock = focusState.isFocused

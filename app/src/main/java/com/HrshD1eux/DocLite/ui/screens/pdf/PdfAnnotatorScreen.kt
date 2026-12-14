@@ -17,6 +17,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -437,9 +438,11 @@ fun PdfAnnotatorScreen(
                 var viewportWidthPx by remember { mutableIntStateOf(1080) }
                 var viewportWindowBounds by remember { mutableStateOf<Rect?>(null) }
                 val pageWindowBounds = remember { mutableStateMapOf<Int, Rect>() }
+                var isDraggingTextSelection by remember { mutableStateOf(false) }
                 val isSingleFingerDragBlocked by rememberUpdatedState(
                     (uiState.isAnnotationMode && uiState.selectedAnnotationTool == AnnotationType.FREE_DRAW) ||
-                        uiState.isTextSelectionMode
+                        uiState.isTextSelectionMode ||
+                        isDraggingTextSelection
                 )
 
                 val targetRenderWidthPx = remember(viewportWidthPx) {
@@ -526,23 +529,29 @@ fun PdfAnnotatorScreen(
                                     val event = awaitPointerEvent()
                                     val touchCount = event.changes.size
 
-                                    // Two-finger gesture: pinch zoom and two-finger 2D pan
+                                    // Two-finger gesture: focal-point pinch zoom and two-finger 2D pan
                                     if (touchCount > 1) {
                                         val zoomChange = event.calculateZoom()
                                         val panChange = event.calculatePan()
+                                        val centroid = event.calculateCentroid(useCurrent = false)
 
                                         if (zoomChange != 1f || panChange != Offset.Zero) {
                                             // Allow zooming out down to 0.45f and deep crisp PDFium tiled vector zoom up to 8.0f
-                                            val newScale = (scale * zoomChange).coerceIn(0.45f, 8.0f)
+                                            val oldScale = scale
+                                            val newScale = (oldScale * zoomChange).coerceIn(0.45f, 8.0f)
+                                            val zoomRatio = if (oldScale > 0f) newScale / oldScale else 1f
                                             val maxX = ((newScale - 1f).coerceAtLeast(0f)) * size.width / 2f
                                             val maxY = ((newScale - 1f).coerceAtLeast(0f)) * size.height / 2f
                                             panOffset = if (newScale <= 1.02f) {
                                                 Offset.Zero
                                             } else {
-                                                Offset(
-                                                    (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
-                                                    (panOffset.y + panChange.y).coerceIn(-maxY, maxY)
-                                                )
+                                                val center = Offset(size.width / 2f, size.height / 2f)
+                                                val focalShift = if (centroid != Offset.Unspecified) {
+                                                    (centroid - center) * (1f - zoomRatio)
+                                                } else Offset.Zero
+                                                val nextX = (panOffset.x * zoomRatio + focalShift.x + panChange.x).coerceIn(-maxX, maxX)
+                                                val nextY = (panOffset.y * zoomRatio + focalShift.y + panChange.y).coerceIn(-maxY, maxY)
+                                                Offset(nextX, nextY)
                                             }
                                             scale = newScale
 
@@ -551,17 +560,19 @@ fun PdfAnnotatorScreen(
                                             }
                                         }
                                     } else if (scale > 1.05f && touchCount == 1 && !isSingleFingerDragBlocked) {
-                                        // Single finger 2D pan when zoomed in: pan X freely and pan Y to top/bottom edges
-                                        // before handing remaining vertical drag to LazyColumn page scrolling
+                                        // Single finger 2D pan when zoomed in: pan X and Y smoothly inside bounds
+                                        // before handing vertical overflow cleanly to LazyColumn page scrolling
                                         val panChange = event.calculatePan()
                                         if (panChange != Offset.Zero) {
                                             val maxX = (scale - 1f) * size.width / 2f
                                             val maxY = (scale - 1f) * size.height / 2f
+                                            val canPanX = (panChange.x > 0f && panOffset.x < maxX - 0.5f) ||
+                                                (panChange.x < 0f && panOffset.x > -maxX + 0.5f)
                                             val canPanY = (panChange.y > 0f && panOffset.y < maxY - 0.5f) ||
                                                 (panChange.y < 0f && panOffset.y > -maxY + 0.5f)
-                                            val horizontalDominant = abs(panChange.x) > abs(panChange.y) * 1.25f
+                                            val horizontalDominant = abs(panChange.x) > abs(panChange.y) * 1.15f
 
-                                            if (canPanY || horizontalDominant) {
+                                            if (canPanY || (horizontalDominant && canPanX)) {
                                                 panOffset = Offset(
                                                     x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
                                                     y = if (canPanY) (panOffset.y + panChange.y).coerceIn(-maxY, maxY) else panOffset.y
@@ -569,7 +580,7 @@ fun PdfAnnotatorScreen(
                                                 event.changes.forEach {
                                                     if (it.positionChanged()) it.consume()
                                                 }
-                                            } else if (panChange.x != 0f) {
+                                            } else if (canPanX) {
                                                 panOffset = Offset(
                                                     x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
                                                     y = panOffset.y
@@ -898,6 +909,7 @@ fun PdfAnnotatorScreen(
                                                     .pointerInput(pageIndex, false) {
                                                         detectDragGesturesAfterLongPress(
                                                             onDragStart = { offset ->
+                                                                isDraggingTextSelection = true
                                                                 viewModel.startTextSelection(
                                                                     pageIndex = pageIndex,
                                                                     normX = (offset.x / size.width).coerceIn(0f, 1f),
@@ -912,7 +924,9 @@ fun PdfAnnotatorScreen(
                                                                     normX = (pos.x / size.width).coerceIn(0f, 1f),
                                                                     normY = (pos.y / size.height).coerceIn(0f, 1f)
                                                                 )
-                                                            }
+                                                            },
+                                                            onDragEnd = { isDraggingTextSelection = false },
+                                                            onDragCancel = { isDraggingTextSelection = false }
                                                         )
                                                     }
                                             }
