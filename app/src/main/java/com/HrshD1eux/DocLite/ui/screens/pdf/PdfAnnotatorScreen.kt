@@ -115,6 +115,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -129,7 +130,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
@@ -142,8 +145,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.HrshD1eux.DocLite.models.AnnotationType
@@ -153,6 +154,8 @@ import com.HrshD1eux.DocLite.models.DrawingPoint
 import com.HrshD1eux.DocLite.models.PdfAnnotation
 import com.HrshD1eux.DocLite.ui.components.PasswordPromptDialog
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -486,7 +489,12 @@ fun PdfAnnotatorScreen(
                 val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                 var viewportWidthPx by remember { mutableIntStateOf(1080) }
                 var viewportWindowBounds by remember { mutableStateOf<Rect?>(null) }
-                val pageWindowBounds = remember { mutableStateMapOf<Int, Rect>() }
+                val pageWindowBounds = remember(uiState.uri) { mutableStateMapOf<Int, Rect>() }
+                val tilePaint = remember {
+                    android.graphics.Paint(
+                        android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG
+                    )
+                }
                 var isDraggingTextSelection by remember { mutableStateOf(false) }
                 val isSingleFingerDragBlocked by rememberUpdatedState(
                     uiState.isEraserMode ||
@@ -500,44 +508,37 @@ fun PdfAnnotatorScreen(
                 )
 
                 val targetRenderWidthPx = remember(viewportWidthPx) {
-                    (viewportWidthPx.coerceAtLeast(1080) * 1.45f).toInt().coerceIn(1350, 1850)
+                    (viewportWidthPx.coerceAtLeast(1080) * 1.35f).toInt().coerceIn(1350, 1950)
                 }
 
-                // Tiled PDFium vector rendering whenever zoomed beyond 1.5x
-                LaunchedEffect(scale, panOffset, visiblePageIndex, viewportWidthPx, viewportWindowBounds) {
-                    if (scale <= 1.5f) {
-                        viewModel.clearActiveTile()
-                        return@LaunchedEffect
+                // Reactive tiled PDFium vector rendering across pinch zoom (115%-2000%), pan, and vertical scroll
+                LaunchedEffect(uiState.uri) {
+                    snapshotFlow {
+                        val visibleIndices = listState.layoutInfo.visibleItemsInfo.mapTo(HashSet()) { it.index }
+                        @Suppress("UNUSED_VARIABLE")
+                        val scrollTracker = listState.firstVisibleItemScrollOffset
+                        @Suppress("UNUSED_VARIABLE")
+                        val panTracker = panOffset
+                        buildVisibleTileRequests(
+                            scale = scale,
+                            viewportWidthPx = viewportWidthPx,
+                            viewportBounds = viewportWindowBounds,
+                            visibleIndices = visibleIndices,
+                            pageBounds = pageWindowBounds
+                        )
                     }
-                    val vpRect = viewportWindowBounds ?: return@LaunchedEffect
-                    val bestEntry = pageWindowBounds.entries
-                        .mapNotNull { (pIdx, pRect) ->
-                            val inter = pRect.intersect(vpRect)
-                            val area = if (!inter.isEmpty) inter.width * inter.height else 0f
-                            if (area > 0f && pRect.width > 1f && pRect.height > 1f) Triple(pIdx, pRect, inter to area) else null
+                        .distinctUntilChanged()
+                        .conflate()
+                        .collect { requests ->
+                            if (requests.isEmpty()) {
+                                viewModel.clearActiveTiles()
+                            } else {
+                                viewModel.renderVisibleTiles(requests)
+                            }
                         }
-                        .maxByOrNull { it.third.second } ?: return@LaunchedEffect
-
-                    val (targetPageIdx, pRect, interPair) = bestEntry
-                    val overlap = interPair.first
-                    val margin = 0.08f
-                    val leftR = (((overlap.left - pRect.left) / pRect.width) - margin).coerceIn(0f, 0.98f)
-                    val topR = (((overlap.top - pRect.top) / pRect.height) - margin).coerceIn(0f, 0.98f)
-                    val rightR = (((overlap.right - pRect.left) / pRect.width) + margin).coerceIn(leftR + 0.02f, 1f)
-                    val bottomR = (((overlap.bottom - pRect.top) / pRect.height) + margin).coerceIn(topR + 0.02f, 1f)
-                    val fullPageW = (viewportWidthPx * scale).roundToInt().coerceIn(2200, 12_000)
-
-                    viewModel.renderTileForRegion(
-                        pageIndex = targetPageIdx,
-                        leftRatio = leftR,
-                        topRatio = topR,
-                        rightRatio = rightR,
-                        bottomRatio = bottomR,
-                        fullPageTargetWidthPx = fullPageW
-                    )
                 }
 
-                // Main PDF Page Viewport Canvas with full 2D Pinch-to-Zoom, Pan (Top/Bottom/Left/Right) & Tiled Vector Zoom
+                // Untransformed viewport host handles bounds measurement & multi-touch gestures up to 2000%
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -575,7 +576,7 @@ fun PdfAnnotatorScreen(
                                 }
                             )
                         }
-                        // Multi-touch pinch zoom & full 2D pan (top, bottom, left, right)
+                        // Multi-touch pinch zoom (45%..2000%) & full 2D pan (top, bottom, left, right)
                         .pointerInput(Unit) {
                             awaitEachGesture {
                                 awaitFirstDown(requireUnconsumed = false)
@@ -590,9 +591,9 @@ fun PdfAnnotatorScreen(
                                         val centroid = event.calculateCentroid(useCurrent = false)
 
                                         if (zoomChange != 1f || panChange != Offset.Zero) {
-                                            // Allow zooming out down to 0.45f and deep crisp PDFium tiled vector zoom up to 8.0f
+                                            // Allow zooming out down to 45% and deep crisp PDFium tiled vector zoom up to 2000%
                                             val oldScale = scale
-                                            val newScale = (oldScale * zoomChange).coerceIn(0.45f, 8.0f)
+                                            val newScale = (oldScale * zoomChange).coerceIn(0.45f, 20.0f)
                                             val zoomRatio = if (oldScale > 0f) newScale / oldScale else 1f
                                             val maxX = ((newScale - 1f).coerceAtLeast(0f)) * size.width / 2f
                                             val maxY = ((newScale - 1f).coerceAtLeast(0f)) * size.height / 2f
@@ -650,14 +651,18 @@ fun PdfAnnotatorScreen(
                                 }
                             }
                         }
-                        .graphicsLayer {
-                            scaleX = scale
-                            scaleY = scale
-                            translationX = panOffset.x
-                            translationY = panOffset.y
-                        }
                 ) {
-                    LazyColumn(
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                                translationX = panOffset.x
+                                translationY = panOffset.y
+                            }
+                    ) {
+                        LazyColumn(
                         state = listState,
                         modifier = Modifier
                             .fillMaxSize()
@@ -704,7 +709,16 @@ fun PdfAnnotatorScreen(
                                         .fillMaxWidth()
                                         .aspectRatio(effectiveRatio)
                                         .onGloballyPositioned { coords ->
-                                            pageWindowBounds[pageIndex] = coords.boundsInWindow()
+                                            val bounds = coords.boundsInWindow()
+                                            val prev = pageWindowBounds[pageIndex]
+                                            if (prev == null ||
+                                                abs(prev.left - bounds.left) > 1f ||
+                                                abs(prev.top - bounds.top) > 1f ||
+                                                abs(prev.width - bounds.width) > 1f ||
+                                                abs(prev.height - bounds.height) > 1f
+                                            ) {
+                                                pageWindowBounds[pageIndex] = bounds
+                                            }
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -743,21 +757,19 @@ fun PdfAnnotatorScreen(
                                             modifier = Modifier.fillMaxSize()
                                         )
 
-                                        // High-DPI Vector Tile Overlay when zoomed in
-                                        val activeTile = uiState.activeTile
-                                        if (scale > 1.5f && activeTile != null && activeTile.pageIndex == pageIndex && !activeTile.bitmap.isRecycled) {
-                                            val tileImg = remember(activeTile.bitmap) { activeTile.bitmap.asImageBitmap() }
+                                        // Subpixel-aligned High-DPI Vector Tile Overlay when zoomed in (>115%..2000%)
+                                        val activeTile = uiState.activeTiles[pageIndex]
+                                        if (scale > 1.15f && activeTile != null && !activeTile.bitmap.isRecycled) {
                                             Canvas(modifier = Modifier.fillMaxSize()) {
-                                                val dstX = (activeTile.leftRatio * size.width).roundToInt()
-                                                val dstY = (activeTile.topRatio * size.height).roundToInt()
-                                                val dstW = ((activeTile.rightRatio - activeTile.leftRatio) * size.width).roundToInt().coerceAtLeast(1)
-                                                val dstH = ((activeTile.bottomRatio - activeTile.topRatio) * size.height).roundToInt().coerceAtLeast(1)
-                                                drawImage(
-                                                    image = tileImg,
-                                                    dstOffset = IntOffset(dstX, dstY),
-                                                    dstSize = IntSize(dstW, dstH),
-                                                    filterQuality = FilterQuality.High
+                                                val dstRect = android.graphics.RectF(
+                                                    activeTile.leftRatio * size.width,
+                                                    activeTile.topRatio * size.height,
+                                                    activeTile.rightRatio * size.width,
+                                                    activeTile.bottomRatio * size.height
                                                 )
+                                                drawIntoCanvas { canvas ->
+                                                    canvas.nativeCanvas.drawBitmap(activeTile.bitmap, null, dstRect, tilePaint)
+                                                }
                                             }
                                         }
 
@@ -1149,6 +1161,7 @@ fun PdfAnnotatorScreen(
                                 }
                             }
                         }
+                    }
                     }
                 }
 
@@ -1607,6 +1620,54 @@ fun PdfAnnotatorScreen(
                 .padding(bottom = 16.dp)
         )
     }
+}
+
+private fun buildVisibleTileRequests(
+    scale: Float,
+    viewportWidthPx: Int,
+    viewportBounds: Rect?,
+    visibleIndices: Set<Int>,
+    pageBounds: Map<Int, Rect>
+): List<PdfTileRequest> {
+    if (scale <= 1.15f) return emptyList()
+    val vpRect = viewportBounds ?: return emptyList()
+    val fullPageW = (viewportWidthPx * scale * 1.10f).roundToInt().coerceIn(2200, 38_000)
+
+    return visibleIndices
+        .mapNotNull { pageIdx ->
+            val pRect = pageBounds[pageIdx] ?: return@mapNotNull null
+            if (pRect.width <= 1f || pRect.height <= 1f) return@mapNotNull null
+            val overlap = pRect.intersect(vpRect)
+            if (overlap.isEmpty) return@mapNotNull null
+            val area = overlap.width * overlap.height
+            if (area <= 0f) return@mapNotNull null
+
+            val rawL = ((overlap.left - pRect.left) / pRect.width).coerceIn(0f, 1f)
+            val rawT = ((overlap.top - pRect.top) / pRect.height).coerceIn(0f, 1f)
+            val rawR = ((overlap.right - pRect.left) / pRect.width).coerceIn(0f, 1f)
+            val rawB = ((overlap.bottom - pRect.top) / pRect.height).coerceIn(0f, 1f)
+            val visW = (rawR - rawL).coerceAtLeast(0.004f)
+            val visH = (rawB - rawT).coerceAtLeast(0.004f)
+            val padX = (visW * 0.08f).coerceIn(0.001f, 0.05f)
+            val padY = (visH * 0.08f).coerceIn(0.001f, 0.05f)
+
+            val leftR = (rawL - padX).coerceIn(0f, 0.996f)
+            val topR = (rawT - padY).coerceIn(0f, 0.996f)
+            val rightR = (rawR + padX).coerceIn((leftR + 0.004f).coerceAtMost(1f), 1f)
+            val bottomR = (rawB + padY).coerceIn((topR + 0.004f).coerceAtMost(1f), 1f)
+
+            area to PdfTileRequest(
+                pageIndex = pageIdx,
+                leftRatio = leftR,
+                topRatio = topR,
+                rightRatio = rightR,
+                bottomRatio = bottomR,
+                fullPageTargetWidthPx = fullPageW
+            )
+        }
+        .sortedByDescending { it.first }
+        .take(2)
+        .map { it.second }
 }
 
 private fun sharePdf(context: Context, fileUri: Uri) {

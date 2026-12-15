@@ -226,7 +226,8 @@ class PdfEngine(private val context: Context) {
 
     /**
      * Renders ONLY the requested normalized crop region [leftRatio..rightRatio] x [topRatio..bottomRatio]
-     * at true vector PDFium resolution matching [fullPageTargetWidthPx], bounded to [maxTileDimPx] per edge.
+     * at true vector PDFium resolution matching [fullPageTargetWidthPx], bounded by [maxTileDimPx]
+     * per edge and [maxTilePixels] total pixels so 115%-2000% zoom stays sharp without OOM.
      */
     suspend fun renderPageRegion(
         pageIndex: Int,
@@ -235,16 +236,17 @@ class PdfEngine(private val context: Context) {
         rightRatio: Float,
         bottomRatio: Float,
         fullPageTargetWidthPx: Int,
-        maxTileDimPx: Int = 1600
+        maxTileDimPx: Int = 3072,
+        maxTilePixels: Long = 7_500_000L
     ): PdfRenderedTile? = withContext(Dispatchers.IO) {
         synchronized(renderLock) {
             val doc = pdfiumDoc ?: return@withContext null
             if (pageIndex < 0 || pageIndex >= cachedPageCount) return@withContext null
 
-            val l = leftRatio.coerceIn(0f, 0.98f)
-            val t = topRatio.coerceIn(0f, 0.98f)
-            val r = rightRatio.coerceIn(l + 0.02f, 1f)
-            val b = bottomRatio.coerceIn(t + 0.02f, 1f)
+            val l = leftRatio.coerceIn(0f, 0.996f)
+            val t = topRatio.coerceIn(0f, 0.996f)
+            val r = rightRatio.coerceIn((l + 0.004f).coerceAtMost(1f), 1f)
+            val b = bottomRatio.coerceIn((t + 0.004f).coerceAtMost(1f), 1f)
 
             return@withContext try {
                 doc.openPage(pageIndex).use { page ->
@@ -252,16 +254,22 @@ class PdfEngine(private val context: Context) {
                     val ptH = page.getPageHeightPoint().coerceAtLeast(1)
                     val ratio = ptW.toFloat() / ptH.toFloat()
 
-                    val clampedFullW = fullPageTargetWidthPx.coerceIn(1080, 12_000)
+                    val clampedFullW = fullPageTargetWidthPx.coerceIn(1080, 40_000)
                     val clampedFullH = (clampedFullW / ratio).roundToInt().coerceAtLeast(1)
 
-                    var tileW = ((r - l) * clampedFullW).roundToInt().coerceAtLeast(64)
-                    var tileH = ((b - t) * clampedFullH).roundToInt().coerceAtLeast(64)
+                    var tileW = ((r - l) * clampedFullW).roundToInt().coerceAtLeast(32)
+                    var tileH = ((b - t) * clampedFullH).roundToInt().coerceAtLeast(32)
 
                     val maxEdge = maxOf(tileW, tileH)
-                    val tileScale = if (maxEdge > maxTileDimPx) maxTileDimPx.toFloat() / maxEdge else 1f
-                    tileW = (tileW * tileScale).roundToInt().coerceAtLeast(64)
-                    tileH = (tileH * tileScale).roundToInt().coerceAtLeast(64)
+                    var tileScale = if (maxEdge > maxTileDimPx) maxTileDimPx.toFloat() / maxEdge else 1f
+                    val scaledPixels = (tileW * tileScale).toLong() * (tileH * tileScale).toLong()
+                    if (scaledPixels > maxTilePixels && scaledPixels > 0L) {
+                        tileScale *= kotlin.math.sqrt(maxTilePixels.toDouble() / scaledPixels).toFloat()
+                    }
+                    if (tileScale < 1f) {
+                        tileW = (tileW * tileScale).roundToInt().coerceAtLeast(32)
+                        tileH = (tileH * tileScale).roundToInt().coerceAtLeast(32)
+                    }
 
                     val effectiveFullW = (tileW / (r - l)).roundToInt().coerceAtLeast(tileW)
                     val effectiveFullH = (tileH / (b - t)).roundToInt().coerceAtLeast(tileH)

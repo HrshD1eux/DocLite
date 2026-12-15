@@ -83,6 +83,20 @@ class PdfiumDeviceInstrumentedTest {
         assertTrue("Tile width must be crisp high resolution", tile!!.bitmap.width >= 800)
         assertTrue("Tile must contain rendered text pixels", bitmapHasDarkPixels(tile.bitmap))
 
+        // 2b. Ultra-deep 2000% (20x) zoom vector crop via PDFium region rendering
+        val deepTile = pdfEngine.renderPageRegion(
+            pageIndex = 0,
+            leftRatio = 0.095f,
+            topRatio = 0.115f,
+            rightRatio = 0.155f,
+            bottomRatio = 0.175f,
+            fullPageTargetWidthPx = 24_000
+        )
+        assertNotNull("2000% zoom PDFium region tile must render on device", deepTile)
+        assertTrue("Effective width must sustain 20x zoom (${deepTile!!.effectiveWidthPx})", deepTile.effectiveWidthPx >= 22_000)
+        assertTrue("20x tile width must stay crisp (${deepTile.bitmap.width})", deepTile.bitmap.width >= 1000)
+        assertTrue("20x tile crop over text must contain dark ink pixels", bitmapHasDarkPixels(deepTile.bitmap))
+
         // 3. Text extraction & search via PdfTextPage
         val extracted = pdfEngine.getPageText(0)
         assertTrue("Extracted text mismatch: $extracted", extracted.contains("DocLite PDFium Native Page 1"))

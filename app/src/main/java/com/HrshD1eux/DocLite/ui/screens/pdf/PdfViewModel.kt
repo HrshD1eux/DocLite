@@ -24,6 +24,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+data class PdfTileRequest(
+    val pageIndex: Int,
+    val leftRatio: Float,
+    val topRatio: Float,
+    val rightRatio: Float,
+    val bottomRatio: Float,
+    val fullPageTargetWidthPx: Int
+)
+
 sealed interface PdfUiState {
     data object Loading : PdfUiState
     data class PasswordRequired(
@@ -41,7 +50,7 @@ sealed interface PdfUiState {
         val activeAnnotationColorHex: String = "#FFEB3B",
         val isTextSelectionMode: Boolean = false,
         val activeTextSelection: PdfTextSelection? = null,
-        val activeTile: PdfRenderedTile? = null,
+        val activeTiles: Map<Int, PdfRenderedTile> = emptyMap(),
         val isSearchActive: Boolean = false,
         val searchQuery: String = "",
         val searchResults: List<PdfSearchResult> = emptyList(),
@@ -343,37 +352,54 @@ class PdfViewModel(
         }
     }
 
-    fun renderTileForRegion(
-        pageIndex: Int,
-        leftRatio: Float,
-        topRatio: Float,
-        rightRatio: Float,
-        bottomRatio: Float,
-        fullPageTargetWidthPx: Int
-    ) {
-        tileJob?.cancel()
-        tileJob = viewModelScope.launch {
-            delay(80)
+    suspend fun renderVisibleTiles(requests: List<PdfTileRequest>) {
+        if (requests.isEmpty()) {
+            clearActiveTiles()
+            return
+        }
+        val currentSuccess = _uiState.value as? PdfUiState.Success ?: return
+        val existingTiles = currentSuccess.activeTiles
+        val nextTiles = HashMap<Int, PdfRenderedTile>(requests.size)
+
+        for (req in requests) {
+            val existing = existingTiles[req.pageIndex]
+            if (existing != null &&
+                !existing.bitmap.isRecycled &&
+                existing.leftRatio <= req.leftRatio + 0.001f &&
+                existing.rightRatio >= req.rightRatio - 0.001f &&
+                existing.topRatio <= req.topRatio + 0.001f &&
+                existing.bottomRatio >= req.bottomRatio - 0.001f &&
+                existing.effectiveWidthPx >= (req.fullPageTargetWidthPx * 0.90f)
+            ) {
+                nextTiles[req.pageIndex] = existing
+                continue
+            }
+
             val tile = documentRepository.pdfEngine.renderPageRegion(
-                pageIndex = pageIndex,
-                leftRatio = leftRatio,
-                topRatio = topRatio,
-                rightRatio = rightRatio,
-                bottomRatio = bottomRatio,
-                fullPageTargetWidthPx = fullPageTargetWidthPx
+                pageIndex = req.pageIndex,
+                leftRatio = req.leftRatio,
+                topRatio = req.topRatio,
+                rightRatio = req.rightRatio,
+                bottomRatio = req.bottomRatio,
+                fullPageTargetWidthPx = req.fullPageTargetWidthPx
             )
             if (tile != null) {
-                _uiState.update { state ->
-                    if (state is PdfUiState.Success) state.copy(activeTile = tile) else state
-                }
+                nextTiles[req.pageIndex] = tile
+            } else if (existing != null && !existing.bitmap.isRecycled) {
+                nextTiles[req.pageIndex] = existing
             }
+        }
+
+        _uiState.update { state ->
+            (state as? PdfUiState.Success)?.copy(activeTiles = nextTiles) ?: state
         }
     }
 
-    fun clearActiveTile() {
+    fun clearActiveTiles() {
         tileJob?.cancel()
         _uiState.update { state ->
-            (state as? PdfUiState.Success)?.copy(activeTile = null) ?: state
+            val current = state as? PdfUiState.Success ?: return@update state
+            if (current.activeTiles.isEmpty()) state else current.copy(activeTiles = emptyMap())
         }
     }
 
